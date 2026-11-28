@@ -1,0 +1,136 @@
+//! One WebRTC stream of the virtual display: H.264 video + Opus audio + an input data channel.
+use crate::config::Config;
+use anyhow::{anyhow, Context, Result};
+use gst::glib;
+use gst::prelude::*;
+use std::sync::Arc;
+use tokio::sync::mpsc::UnboundedSender;
+use tracing::{error, warn};
+
+pub type OnInput = Arc<dyn Fn(&str) + Send + Sync>;
+
+pub struct Stream {
+    pub pipeline: gst::Pipeline,
+    webrtc: gst::Element,
+    venc: gst::Element,
+    _dc: Option<gst_webrtc::WebRTCDataChannel>,
+}
+
+impl Stream {
+    pub fn start(cfg: &Config, fps: u32, kbps: u32, out: UnboundedSender<String>, on_input: OnInput) -> Result<Self> {
+        let fps = fps.clamp(10, 60);
+        let kbps = kbps.clamp(300, 30_000);
+        let pulse = cfg.pulse_socket();
+        let audio = if pulse.exists() {
+            format!(
+                "pulsesrc server=unix:{} device=browser.monitor do-timestamp=true provide-clock=false buffer-time=40000 latency-time=10000 \
+                 ! queue max-size-time=100000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
+                 ! opusenc bitrate=128000 frame-size=10 ! rtpopuspay pt=111 \
+                 ! application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000 ! webrtc.",
+                pulse.display()
+            )
+        } else {
+            String::new()
+        };
+        let desc = format!(
+            "webrtcbin name=webrtc bundle-policy=max-bundle \
+             ximagesrc display-name={display} show-pointer=false use-damage=false remote=false \
+             ! video/x-raw,framerate={fps}/1 ! queue max-size-buffers=1 leaky=downstream \
+             ! videoconvert n-threads=2 ! video/x-raw,format=I420 \
+             ! x264enc name=venc tune=zerolatency speed-preset=ultrafast bitrate={kbps} key-int-max={gop} vbv-buf-capacity=200 \
+             ! video/x-h264,profile=constrained-baseline \
+             ! rtph264pay config-interval=-1 aggregate-mode=zero-latency pt=102 \
+             ! application/x-rtp,media=video,encoding-name=H264,payload=102,clock-rate=90000 ! webrtc. {audio}",
+            display = cfg.display_name(),
+            gop = fps * 4,
+        );
+        let pipeline = gst::parse::launch(&desc)
+            .context("build pipeline")?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow!("not a pipeline"))?;
+        let webrtc = pipeline.by_name("webrtc").ok_or_else(|| anyhow!("no webrtcbin"))?;
+        let venc = pipeline.by_name("venc").ok_or_else(|| anyhow!("no encoder"))?;
+
+        // Keep media on a fixed UDP port range so the firewall can allow it.
+        let ice = webrtc.property::<glib::Object>("ice-agent");
+        ice.set_property("min-rtp-port", cfg.rtp_min);
+        ice.set_property("max-rtp-port", cfg.rtp_max);
+        if let Some(stun) = &cfg.stun {
+            webrtc.set_property("stun-server", stun.replace("stun:", "stun://"));
+        }
+
+        let weak = webrtc.downgrade();
+        let o = out.clone();
+        webrtc.connect("on-negotiation-needed", false, move |_| {
+            let Some(w) = weak.upgrade() else { return None };
+            let weak2 = w.downgrade();
+            let o2 = o.clone();
+            let promise = gst::Promise::with_change_func(move |reply| {
+                let Some(w) = weak2.upgrade() else { return };
+                let offer = match reply {
+                    Ok(Some(r)) => match r.get::<gst_webrtc::WebRTCSessionDescription>("offer") {
+                        Ok(o) => o,
+                        Err(e) => return error!("no offer: {e}"),
+                    },
+                    other => return error!("create-offer failed: {other:?}"),
+                };
+                w.emit_by_name::<()>("set-local-description", &[&offer, &None::<gst::Promise>]);
+                if let Ok(sdp) = offer.sdp().as_text() {
+                    let _ = o2.send(serde_json::json!({"t": "offer", "sdp": sdp}).to_string());
+                }
+            });
+            w.emit_by_name::<()>("create-offer", &[&None::<gst::Structure>, &promise]);
+            None
+        });
+
+        let o = out.clone();
+        webrtc.connect("on-ice-candidate", false, move |v| {
+            let mline = v[1].get::<u32>().unwrap_or(0);
+            let cand = v[2].get::<String>().unwrap_or_default();
+            let _ = o.send(serde_json::json!({"t": "ice", "mline": mline, "cand": cand}).to_string());
+            None
+        });
+
+        pipeline.set_state(gst::State::Playing).context("start pipeline")?;
+
+        let dc = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCDataChannel>>(
+            "create-data-channel",
+            &[&"input", &None::<gst::Structure>],
+        );
+        match &dc {
+            Some(dc) => {
+                dc.connect_on_message_string(move |_, s| {
+                    if let Some(s) = s {
+                        on_input(s);
+                    }
+                });
+            }
+            None => warn!("no data channel; input goes over the WebSocket"),
+        }
+
+        Ok(Stream { pipeline, webrtc, venc, _dc: dc })
+    }
+
+    pub fn set_answer(&self, sdp: &str) -> Result<()> {
+        let msg = gst_sdp::SDPMessage::parse_buffer(sdp.as_bytes()).map_err(|_| anyhow!("bad SDP"))?;
+        let answer = gst_webrtc::WebRTCSessionDescription::new(gst_webrtc::WebRTCSDPType::Answer, msg);
+        self.webrtc.emit_by_name::<()>("set-remote-description", &[&answer, &None::<gst::Promise>]);
+        Ok(())
+    }
+
+    pub fn add_ice(&self, mline: u32, cand: &str) {
+        if !cand.is_empty() {
+            self.webrtc.emit_by_name::<()>("add-ice-candidate", &[&mline, &cand]);
+        }
+    }
+
+    pub fn set_bitrate(&self, kbps: u32) {
+        self.venc.set_property("bitrate", kbps.clamp(300, 30_000));
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}

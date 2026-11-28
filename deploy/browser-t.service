@@ -1,0 +1,27 @@
+[Unit]
+Description=browser-t remote browser
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=browser-t
+Group=browser-t
+Environment=BT_DATA=/var/lib/browser-t
+Environment=BT_RUN=/run/browser-t
+Environment=BT_BIND=127.0.0.1:3270
+Environment=HOME=/var/lib/browser-t
+EnvironmentFile=-/etc/browser-t.env
+RuntimeDirectory=browser-t
+StateDirectory=browser-t
+ExecStartPre=+/usr/local/lib/browser-t/firewall.sh
+ExecStart=/usr/local/bin/browser-t serve
+Restart=always
+RestartSec=2
+PrivateTmp=true
+NoNewPrivileges=false
+MemoryMax=3G
+TimeoutStopSec=15
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target

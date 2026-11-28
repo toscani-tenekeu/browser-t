@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="robots" content="noindex">
+<title>browser-t</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body class="app">
+<video id="screen" autoplay playsinline muted></video>
+<textarea id="sink" aria-label="Keyboard input" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+
+<div id="overlay" class="overlay"><div class="msg"><span id="ovtext">Connecting…</span><button id="ovbtn" hidden>Reconnect</button></div></div>
+<button id="unmute" class="pill" hidden>Click anywhere for sound</button>
+
+<div id="bar" class="bar">
+  <span id="stat" class="stat" title="Round trip to the server"><i class="dot"></i><span id="rtt">–</span></span>
+  <label>Quality
+    <select id="q">
+      <option value="1500">Low · 1.5 Mbps</option>
+      <option value="3000">Medium · 3 Mbps</option>
+      <option value="4000">Standard · 4 Mbps</option>
+      <option value="6000">High · 6 Mbps</option>
+      <option value="10000">Very high · 10 Mbps</option>
+    </select>
+  </label>
+  <label>FPS
+    <select id="fps"><option>30</option><option>60</option></select>
+  </label>
+  <label>Screen
+    <select id="res">
+      <option value="fit">Fit this window</option>
+      <option value="1280x720">1280 × 720</option>
+      <option value="1600x900">1600 × 900</option>
+      <option value="1920x1080">1920 × 1080</option>
+    </select>
+  </label>
+  <button id="dl">Downloads</button>
+  <button id="fs">Full screen</button>
+  <button id="more" aria-haspopup="true" aria-label="More">⋯</button>
+  <div id="menu" class="menu" hidden>
+    <button id="restart">Restart Chrome</button>
+    <button id="logout">Sign out</button>
+  </div>
+</div>
+<button id="handle" class="handle" title="Show toolbar" aria-label="Show toolbar"></button>
+
+<aside id="panel" class="panel" hidden>
+  <header><h2>Downloads on the server</h2><button id="close" aria-label="Close">×</button></header>
+  <p class="muted small">Files saved by Chrome or fetched here stay on the server. Download them to this device when you want. <span id="disk"></span></p>
+  <form id="fetch">
+    <input id="url" type="url" placeholder="Paste a direct file link to fetch at server speed" required>
+    <button type="submit">Fetch</button>
+  </form>
+  <p id="ferr" class="err small"></p>
+  <ul id="jobs" class="list"></ul>
+  <ul id="files" class="list"></ul>
+</aside>
+<script src="/assets/app.js"></script>
+</body>
+</html>
