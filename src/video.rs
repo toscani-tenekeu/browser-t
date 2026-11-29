@@ -49,6 +49,9 @@ pub struct Meta {
     /// can't be played by browsers (AC-3, E-AC-3, DTS…).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio: Vec<AudioTrack>,
+    /// Picture heights the source offers (e.g. 2160, 1080, 720…), for the quality menu.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heights: Vec<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -271,12 +274,8 @@ pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<Video
         return bad("The download quota is full. Delete some videos first.");
     }
     let max_kbps = req.max_kbps.filter(|k| *k >= 200);
-    let height = match req.height.unwrap_or(if max_kbps.is_some() { 1440 } else { 1080 }) {
-        h if h <= 480 => 480,
-        h if h <= 720 => 720,
-        h if h <= 1080 => 1080,
-        _ => 1440,
-    };
+    // Any height from 144p to 4K; yt-dlp picks the closest the source offers.
+    let height = req.height.unwrap_or(if max_kbps.is_some() { 1440 } else { 1080 }).clamp(144, 2160);
     let id = match app.db.fetch_add(parsed.as_str(), "video") {
         Ok(id) => id,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -428,6 +427,16 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, max_kbps: Op
         thumb: None,
         fetched_at: crate::db::now(),
         audio: Vec::new(),
+        heights: {
+            let mut h: Vec<u64> = info["formats"].as_array().map(|a| a.iter()
+                .filter(|f| f["vcodec"].as_str().map(|v| v != "none").unwrap_or(false))
+                .filter_map(|f| f["height"].as_u64())
+                .filter(|h| *h >= 140 && *h <= 2160)
+                .collect()).unwrap_or_default();
+            h.sort_unstable_by(|a, b| b.cmp(a));
+            h.dedup();
+            h
+        },
     };
     // A live broadcast: play the original stream through the server, without saving it.
     if info["is_live"].as_bool() == Some(true) {
