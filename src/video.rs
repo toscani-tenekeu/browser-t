@@ -979,3 +979,61 @@ pub async fn rthumb(_: Authed, State(app): State<Arc<App>>, axum::extract::Query
         _ => StatusCode::BAD_GATEWAY.into_response(),
     }
 }
+
+/// "Play in the stream": play a saved video with mpv on the remote screen, so it reaches the
+/// viewer through the adaptive browser stream (no big file to download, no buffering).
+pub async fn stream_play(_: Authed, State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    let path = app.cfg.downloads().join(&name);
+    if name.contains('/') || name.starts_with('.') || !path.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut player = app.player.lock().await;
+    if let Some(mut old) = player.take() {
+        let _ = old.kill().await;
+    }
+    let (w, h) = app.db.screen();
+    let hdr = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0"])
+        .arg(&path)
+        .output()
+        .await
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("smpte2084"))
+        .unwrap_or(false);
+    let mut c = Command::new("mpv");
+    c.args([
+        "--no-terminal", "--force-window=yes", "--no-border", "--ontop", "--keep-open=no",
+        "--hwdec=no", "--vo=x11", "--framedrop=decoder+vo", "--vd-lavc-threads=4", "--vd-lavc-fast=yes",
+        "--vd-lavc-skiploopfilter=all", "--cache=yes", "--demuxer-max-bytes=150MiB", "--osd-level=1",
+        "--alang=fre,fra,fr,eng,en", "--title=browser-t player",
+    ])
+    .arg(format!("--geometry={w}x{h}+0+0"));
+    if hdr {
+        // HDR10 to normal colours, at the screen's size (cheaper than at 4K).
+        c.arg(format!(
+            "--vf=lavfi=[scale=-2:{h}:flags=fast_bilinear,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p]"
+        ));
+    }
+    c.arg("--").arg(&path)
+        .env("DISPLAY", app.cfg.display_name())
+        .env("XAUTHORITY", app.cfg.xauth())
+        .env("PULSE_SERVER", format!("unix:{}", app.cfg.pulse_socket().display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    match c.spawn() {
+        Ok(child) => {
+            info!("player: {name} in the stream");
+            *player = Some(child);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(_) => bad("The player (mpv) is not installed on the server."),
+    }
+}
+
+pub async fn stream_stop(_: Authed, State(app): State<Arc<App>>) -> StatusCode {
+    if let Some(mut p) = app.player.lock().await.take() {
+        let _ = p.kill().await;
+    }
+    StatusCode::NO_CONTENT
+}

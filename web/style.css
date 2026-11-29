@@ -178,6 +178,8 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 .wresults { grid-row: 2; min-height: 0; }
 .wcard .wthumb { width: 100%; aspect-ratio: 16 / 9; }
 
+/* the speed meter also shows over the watch page */
+.meter { z-index: 35 !important; }
 /* floating speed meter (draggable) */
 .meter { position: fixed; right: 14px; bottom: 14px; z-index: 11; display: grid; gap: 1px; padding: 5px 9px;
   font: 400 11px/1.35 ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums;

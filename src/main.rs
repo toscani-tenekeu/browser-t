@@ -48,6 +48,8 @@ pub struct App {
     pub videos: video::Jobs,
     /// Latest GitHub release (tag, page), checked at most once an hour.
     pub latest: std::sync::Mutex<Option<(std::time::Instant, String, String)>>,
+    /// mpv playing a saved video inside the remote screen ("Play in the stream").
+    pub player: tokio::sync::Mutex<Option<tokio::process::Child>>,
 }
 
 #[derive(Embed)]
@@ -136,6 +138,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         fetches: files::Fetches::default(),
         videos: video::Jobs::default(),
         latest: std::sync::Mutex::new(None),
+        player: tokio::sync::Mutex::new(None),
     });
     tokio::spawn(files::janitor(app.clone()));
     netmeter::spawn(app.db.clone(), app.events.clone());
@@ -171,6 +174,8 @@ async fn serve(cfg: config::Config) -> Result<()> {
         .route("/api/thumb/{name}", get(video::thumb))
         .route("/api/audio/{file}", get(video::audio_file))
         .route("/api/library/{name}/audio", post(video::audio_prepare))
+        .route("/api/library/{name}/stream", post(video::stream_play))
+        .route("/api/player", delete(video::stream_stop))
         .route("/ws", get(ws::handler))
         .with_state(app);
 
