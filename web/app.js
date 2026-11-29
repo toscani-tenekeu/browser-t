@@ -346,7 +346,7 @@ $("restart").onclick = async () => { $("menu").hidden = true; await fetch("/api/
 $("logout").onclick = async () => { await fetch("/api/logout", { method: "POST" }); location.href = "/login"; };
 
 // ---------- live stats + adaptive bitrate ----------
-let prev = null, calm = 0, statTick = 0;
+let prev = null, calm = 0, statTick = 0, jbPrev = 0;
 setInterval(async () => {
   if (!pc) return;
   const stats = await pc.getStats().catch(() => null);
@@ -376,10 +376,12 @@ setInterval(async () => {
     $("yrx").textContent = rate(((now.pin - prev.pin) * 8) / dt);
     $("ytx").textContent = rate(((now.pout - prev.pout) * 8) / dt);
     // Back off quickly when the connection struggles, climb back slowly when it is calm.
-    if (loss > 0.02 || jb > 120 || froze) { target = Math.max(800, target * 0.7); calm = 0; }
-    else if (loss < 0.005 && jb < 60) { if (++calm >= 3) target = Math.min(cap, target * 1.12 + 250); }
+    if (watching) { /* stream paused for the HD player */ }
+    else if (loss > 0.02 || froze || (jb > 250 && jb > jbPrev + 40)) { target = Math.max(1200, target * 0.75); calm = 0; }
+    else if (loss < 0.005) { if (++calm >= 3) target = Math.min(cap, target * 1.15 + 300); }
     else calm = 0;
-    setBitrate(watching ? 400 : target);
+    jbPrev = jb;
+    if (!watching) setBitrate(target);
     // Every 5 s, report what this device really gets, for diagnosis in the server log.
     if (++statTick % 5 === 0 && ws && ws.readyState === 1) {
       const dec = v.framesDecoded ? (v.totalDecodeTime || 0) / v.framesDecoded * 1000 : 0;
@@ -514,7 +516,7 @@ connect();
 // stream while it downloads, then switches to the saved file, which can be seeked anywhere.
 const pvideo = $("pvideo");
 const enc = encodeURIComponent;
-let hdQuality = +(localStorage.getItem("bt-hd-q") || 1080);
+let hdQuality = +(localStorage.getItem("bt-hd-q") ?? 0); // 0 = Auto
 let job = null, jobTimer = 0, current = null, wasMuted = true, library = [];
 
 function markQuality() { document.querySelectorAll(".hdq [data-h]").forEach((b) => b.classList.toggle("on", +b.dataset.h === hdQuality)); }
@@ -556,13 +558,15 @@ function openWatch() {
     releaseAll();
     wasMuted = video.muted;
     video.muted = true;
-    setBitrate(400); // keep the live stream light while a video plays
+    // Stop the browser stream completely so the whole connection goes to the video.
+    if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "pause", on: true }));
   }
   $("player").hidden = false;
   $("bar").classList.remove("show");
   loadLibrary();
 }
 function closeWatch() {
+  stopMse();
   savePos();
   clearTimeout(jobTimer);
   job = null;
@@ -571,7 +575,10 @@ function closeWatch() {
   pvideo.load();
   $("player").hidden = true;
   watching = false;
+  gate.want = false;
   video.muted = wasMuted;
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "pause", on: false }));
+  sentKbps = 0;
   setBitrate(target);
   sink.focus({ preventScroll: true });
 }
@@ -601,6 +608,8 @@ function showMeta(meta, name) {
 $("wmore").onclick = () => { const b = $("wdescbox"); b.classList.toggle("open"); $("wmore").textContent = b.classList.contains("open") ? "Show less" : "Show more"; };
 
 function resetStage() {
+  stopMse();
+  pvideo.playbackRate = 1;
   pvideo.pause();
   pvideo.removeAttribute("src");
   pvideo.load();
@@ -610,20 +619,52 @@ function resetStage() {
   $("wserver").textContent = "";
 }
 
-async function startJob(source) {
+// Measure this device's real download speed from the server (about 2 seconds).
+async function measureKbps() {
+  try {
+    const ctl = new AbortController();
+    const r = await fetch(`/api/speedtest?bytes=${16 << 20}&_=${Date.now()}`, { signal: ctl.signal, cache: "no-store" });
+    const rd = r.body.getReader();
+    const t0 = performance.now();
+    let bytes = 0, t1 = 0, b1 = 0;
+    for (;;) {
+      const { done, value } = await rd.read();
+      if (done) break;
+      bytes += value.length;
+      const el = performance.now() - t0;
+      if (!t1 && el > 400) { t1 = performance.now(); b1 = bytes; } // skip the TCP ramp-up
+      if (el > 2600) { ctl.abort(); break; }
+    }
+    const secs = t1 ? (performance.now() - t1) / 1000 : (performance.now() - t0) / 1000;
+    return Math.round((((bytes - b1) * 8) / Math.max(secs, 0.2)) / 1000);
+  } catch { return 0; }
+}
+
+async function startJob(source, opts = {}) {
   openWatch();
   savePos();
   resetStage();
   current = null;
-  showMeta({ title: source === "tab" ? "Reading the address of the open tab…" : "Reading the copied link…" });
+  stalls = [];
+  if (!opts.keepTitle) showMeta({ title: source === "tab" ? "Reading the address of the open tab…" : source === "clipboard" ? "Reading the copied link…" : "Getting the video…" });
+  const body = { source, height: hdQuality || undefined };
+  if (opts.url) body.url = opts.url;
+  let budget = opts.budget || 0;
+  if (!hdQuality && !budget) {
+    showWait("Checking your connection…");
+    const k = await measureKbps();
+    if (k > 0) budget = Math.max(300, Math.round(k * 0.7));
+    $("wserver").textContent = k ? `Your connection ≈ ${rate(k * 1000)}` : "";
+  }
+  if (budget) body.max_kbps = budget;
   showWait("Getting the video…");
   let j = {};
   try {
-    const r = await fetch("/api/video", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ source, height: hdQuality }) });
+    const r = await fetch("/api/video", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
     j = await r.json().catch(() => ({}));
     if (!r.ok) { showMeta({ title: "This video could not be opened" }); return showWait(j.error || "The video could not be fetched.", "", null, false); }
   } catch { return showWait("The server could not be reached.", "", null, false); }
-  job = { id: j.id, live: false, url: j.url };
+  job = { id: j.id, live: false, url: j.url, budget, broadcast: false };
   showWait("Getting the video…", j.url);
   pollJob();
 }
@@ -642,9 +683,8 @@ async function pollJob() {
     $("wserver").textContent = "● LIVE · played through the server, not saved";
     if (!job.live) {
       job.live = true;
-      pvideo.src = `/api/video/${id}/live`;
-      pvideo.play().catch(() => {});
-      showWait("Joining the live stream…", "", null, true);
+      job.broadcast = true;
+      playLive(`/api/video/${id}/live`, st.codecs, "broadcast", "Joining the live stream…");
     }
     return; // nothing more to poll for a broadcast
   }
@@ -658,17 +698,115 @@ async function pollJob() {
   $("wserver").textContent = st.size ? `Server copy ${Math.round(pct)}% · ${fmt(st.done)} of ${fmt(st.size)}` : "Server copy starting…";
   if (st.live && !job.live) {
     job.live = true;
-    pvideo.src = `/api/video/${id}/live`;
-    pvideo.play().catch(() => {});
-    showWait("Starting…", "", null, true);
+    playLive(`/api/video/${id}/live`, st.codecs, "follow", "Starting…");
   } else if (!st.live && pvideo.paused) {
     showWait(st.status === "info" ? "Getting the video…" : "The server is fetching the video…", st.size ? `${fmt(st.done)} of ${fmt(st.size)}` : "", st.size ? pct : null);
   }
   jobTimer = setTimeout(pollJob, 700);
 }
-pvideo.addEventListener("playing", () => { $("pwait").hidden = true; });
-pvideo.addEventListener("waiting", () => { if (job && job.live) showWait("Buffering…", "", null, true); });
-pvideo.addEventListener("canplay", () => { if (!pvideo.paused || job) $("pwait").hidden = true; });
+// ----- Buffering like YouTube: start or resume only with a few seconds in hand -----
+// gate.need: seconds of video that must be loaded ahead before playing (0 = no gate).
+const gate = { need: 0, want: false, holding: false };
+let stalls = [];
+function ahead() {
+  const b = pvideo.buffered, t = pvideo.currentTime;
+  for (let i = 0; i < b.length; i++) if (b.start(i) <= t + 0.25 && b.end(i) > t) return b.end(i) - t;
+  return 0;
+}
+// Live streams go through Media Source Extensions: the page keeps downloading even while the
+// video waits, so we control the buffer, and can speed up slightly to stay close to live.
+let mse = null;
+function stopMse() { if (mse) { mse.ctl.abort(); mse = null; } }
+async function playLive(url, codecs, kind, msg) {
+  stopMse();
+  const type = `video/mp4; codecs="${codecs}"`;
+  if (!codecs || !window.MediaSource || !MediaSource.isTypeSupported(type)) return startGated(url, kind === "broadcast" ? 3 : 2, msg);
+  const me = { ctl: new AbortController(), kind };
+  mse = me;
+  const ms = new MediaSource();
+  gate.need = kind === "broadcast" ? 3 : 2; gate.want = true; gate.holding = true;
+  pvideo.autoplay = false;
+  pvideo.src = URL.createObjectURL(ms);
+  showWait(msg, "", null, true);
+  await new Promise((r) => ms.addEventListener("sourceopen", r, { once: true }));
+  let sb;
+  try { sb = ms.addSourceBuffer(type); } catch { mse = null; return startGated(url, gate.need, msg); }
+  const queue = [];
+  const pump = () => {
+    if (mse !== me || sb.updating || !queue.length) return;
+    try {
+      // Keep memory small: drop what was played more than 30 s ago.
+      const t = pvideo.currentTime;
+      if (sb.buffered.length && t - sb.buffered.start(0) > 40) { sb.remove(0, t - 30); return; }
+      sb.appendBuffer(queue.shift());
+    } catch (e) { if (e.name === "QuotaExceededError") setTimeout(pump, 500); }
+  };
+  sb.addEventListener("updateend", pump);
+  try {
+    const r = await fetch(url, { signal: me.ctl.signal, cache: "no-store" });
+    const rd = r.body.getReader();
+    for (;;) {
+      const { done, value } = await rd.read();
+      if (done || mse !== me) break;
+      queue.push(value);
+      pump();
+    }
+    if (mse === me) { const end = () => { if (!sb.updating && !queue.length) { try { ms.endOfStream(); } catch {} } else setTimeout(end, 200); }; end(); }
+  } catch {}
+}
+// Stay near the live edge: when more than 6 s is buffered, play 8% faster until 3 s remain.
+setInterval(() => {
+  if (!mse || mse.kind !== "broadcast" || pvideo.paused) return;
+  const a = ahead();
+  if (a > 6 && pvideo.playbackRate === 1) pvideo.playbackRate = 1.08;
+  else if (a < 3 && pvideo.playbackRate !== 1) pvideo.playbackRate = 1;
+}, 500);
+
+function startGated(src, need, msg) {
+  gate.need = need; gate.want = true; gate.holding = true;
+  pvideo.autoplay = false;
+  pvideo.src = src;
+  showWait(msg, "", null, true);
+}
+function note(text) { const n = $("wnote"); n.textContent = text; n.hidden = false; clearTimeout(note.t); note.t = setTimeout(() => { n.hidden = true; }, 5000); }
+setInterval(() => {
+  if (!watching || !gate.holding) return;
+  const a = ahead();
+  const need = gate.need;
+  if (a >= need || (isFinite(pvideo.duration) && pvideo.currentTime + a >= pvideo.duration - 0.5)) {
+    gate.holding = false;
+    $("pwait").hidden = true;
+    if (gate.want) pvideo.play().catch(() => {});
+  } else if (!$("pwait").hidden || pvideo.paused) {
+    $("psub").textContent = `${a.toFixed(1)} s of ${need} s loaded`;
+  }
+}, 250);
+pvideo.addEventListener("playing", () => { $("pwait").hidden = true; gate.holding = false; });
+pvideo.addEventListener("waiting", () => {
+  if (!watching || !gate.want || pvideo.seeking) return;
+  // Ran out of video: hold until a comfortable buffer is back instead of stuttering.
+  const now = Date.now();
+  stalls = stalls.filter((t) => now - t < 60000);
+  stalls.push(now);
+  gate.need = Math.min(10, 4 + 2 * (stalls.length - 1));
+  gate.holding = true;
+  pvideo.pause();
+  showWait("Buffering…", "", null, true);
+  // A live broadcast that keeps stalling: drop one quality step, like YouTube's Auto.
+  if (job && job.broadcast && stalls.length >= 2) stepDown();
+});
+pvideo.addEventListener("play", () => { gate.want = true; });
+pvideo.addEventListener("pause", () => { if (!gate.holding) gate.want = false; });
+async function stepDown() {
+  const j = job;
+  if (!j || j.stepping) return;
+  j.stepping = true;
+  const cur = j.budget || (hdQuality >= 1080 ? 6000 : hdQuality >= 720 ? 2500 : 1400);
+  const next = Math.max(300, Math.round(cur * 0.55));
+  note(`Your connection can't keep up: switching to a lower quality (≤ ${rate(next * 1000)})`);
+  clearTimeout(jobTimer);
+  await startJob("url", { url: j.url, budget: next, keepTitle: true });
+}
 
 // Play a saved file. When `fromLive` is set, keep the position reached in the live stream.
 function playFile(name, meta, fromLive = false) {
@@ -686,11 +824,13 @@ function playFile(name, meta, fromLive = false) {
   $("wdel").hidden = false;
   if (!fromLive) { $("wserver").textContent = "Saved on the server"; showWait("Loading…", "", null, true); }
   if (meta && meta.thumb) { $("wposter").src = `/api/thumb/${enc(name)}`; $("wposter").hidden = false; }
+  gate.need = 2; gate.want = wasPlaying; gate.holding = true;
+  stopMse();
+  pvideo.autoplay = false;
+  pvideo.playbackRate = +(localStorage.getItem("bt-rate") || 1);
   pvideo.src = src + "?inline=1";
   pvideo.addEventListener("loadedmetadata", () => {
     if (t > 5 && t < pvideo.duration - 5) pvideo.currentTime = t;
-    if (wasPlaying) pvideo.play().catch(() => {});
-    $("pwait").hidden = true;
   }, { once: true });
   markCurrent();
   pvideo.focus({ preventScroll: true });
@@ -710,7 +850,7 @@ pvideo.addEventListener("ended", () => { if (current) localStorage.removeItem("b
 pvideo.volume = +(localStorage.getItem("bt-vol") || 1);
 pvideo.muted = localStorage.getItem("bt-muted") === "1";
 pvideo.addEventListener("volumechange", () => { localStorage.setItem("bt-vol", pvideo.volume); localStorage.setItem("bt-muted", pvideo.muted ? "1" : "0"); });
-pvideo.addEventListener("ratechange", () => localStorage.setItem("bt-rate", pvideo.playbackRate));
+pvideo.addEventListener("ratechange", () => { if (!mse) localStorage.setItem("bt-rate", pvideo.playbackRate); });
 pvideo.addEventListener("loadedmetadata", () => { pvideo.playbackRate = +(localStorage.getItem("bt-rate") || 1); });
 
 $("wdel").onclick = async () => {
