@@ -153,6 +153,8 @@ async fn serve(cfg: config::Config) -> Result<()> {
         .route("/api/fetch", post(files::fetch_start))
         .route("/api/fetches", get(files::fetch_list))
         .route("/api/fetches/{id}", delete(files::fetch_cancel))
+        .route("/api/fetches/{id}/pause", post(files::fetch_pause))
+        .route("/api/fetches/{id}/resume", post(files::fetch_resume))
         .route("/api/speedtest", get(speedtest))
         .route("/api/video", post(video::start))
         .route("/api/video/{id}", get(video::status))

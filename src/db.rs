@@ -17,6 +17,16 @@ pub struct FetchRow {
     pub status: String,
     pub error: Option<String>,
     pub created: i64,
+    /// file | video | torrent
+    pub kind: String,
+    /// Live details: peers, platform and quality, host…
+    pub info: Option<String>,
+    /// Files this job produced (JSON array), for "delete from disk".
+    #[serde(skip)]
+    pub files: Option<String>,
+    /// Options to restart the job with (JSON), e.g. the video quality.
+    #[serde(skip)]
+    pub opts: Option<String>,
 }
 
 pub fn now() -> i64 {
@@ -38,6 +48,11 @@ impl Db {
                 id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
                 size INTEGER, done INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, error TEXT, created INTEGER NOT NULL);",
         )?;
+        // Columns added later: ignore the error when they already exist.
+        let _ = c.execute("ALTER TABLE fetches ADD COLUMN kind TEXT NOT NULL DEFAULT 'file'", []);
+        let _ = c.execute("ALTER TABLE fetches ADD COLUMN info TEXT", []);
+        let _ = c.execute("ALTER TABLE fetches ADD COLUMN files TEXT", []);
+        let _ = c.execute("ALTER TABLE fetches ADD COLUMN opts TEXT", []);
         Ok(Db(Arc::new(Mutex::new(c))))
     }
 
@@ -108,11 +123,11 @@ impl Db {
         Ok(())
     }
 
-    pub fn fetch_add(&self, url: &str) -> Result<i64> {
+    pub fn fetch_add(&self, url: &str, kind: &str) -> Result<i64> {
         let c = self.conn();
         c.execute(
-            "INSERT INTO fetches(url,status,created) VALUES(?1,'running',?2)",
-            params![url, now()],
+            "INSERT INTO fetches(url,status,created,kind) VALUES(?1,'running',?2,?3)",
+            params![url, now(), kind],
         )?;
         Ok(c.last_insert_rowid())
     }
@@ -122,6 +137,47 @@ impl Db {
             "UPDATE fetches SET name=?2, size=?3, done=?4 WHERE id=?1",
             params![id, name, size, done],
         );
+    }
+
+    pub fn fetch_get(&self, id: i64) -> Option<FetchRow> {
+        self.conn()
+            .query_row(
+                "SELECT id,url,name,size,done,status,error,created,kind,info,files,opts FROM fetches WHERE id=?1",
+                [id],
+                |r| {
+                    Ok(FetchRow {
+                        id: r.get(0)?, url: r.get(1)?, name: r.get(2)?, size: r.get(3)?, done: r.get(4)?, status: r.get(5)?,
+                        error: r.get(6)?, created: r.get(7)?, kind: r.get(8)?, info: r.get(9)?, files: r.get(10)?, opts: r.get(11)?,
+                    })
+                },
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn fetch_set(&self, id: i64, column: &str, value: &str) {
+        if matches!(column, "files" | "opts") {
+            let _ = self.conn().execute(&format!("UPDATE fetches SET {column}=?2 WHERE id=?1"), params![id, value]);
+        }
+    }
+
+    /// Mark a paused or failed job as running again.
+    pub fn fetch_restart(&self, id: i64) {
+        let _ = self.conn().execute("UPDATE fetches SET status='running', error=NULL WHERE id=?1", [id]);
+    }
+
+    pub fn fetch_delete(&self, id: i64) {
+        let _ = self.conn().execute("DELETE FROM fetches WHERE id=?1", [id]);
+    }
+
+    pub fn fetch_info(&self, id: i64, info: &str) {
+        let _ = self.conn().execute("UPDATE fetches SET info=?2 WHERE id=?1", params![id, info]);
+    }
+
+    /// Remove a finished or failed job from the list (running jobs are cancelled instead).
+    pub fn fetch_remove(&self, id: i64) -> bool {
+        self.conn().execute("DELETE FROM fetches WHERE id=?1 AND status != 'running'", [id]).map(|n| n > 0).unwrap_or(false)
     }
 
     pub fn fetch_finish(&self, id: i64, status: &str, error: Option<&str>) {
@@ -134,7 +190,7 @@ impl Db {
     pub fn fetch_list(&self) -> Result<Vec<FetchRow>> {
         let c = self.conn();
         let mut st = c.prepare(
-            "SELECT id,url,name,size,done,status,error,created FROM fetches ORDER BY id DESC LIMIT 30",
+            "SELECT id,url,name,size,done,status,error,created,kind,info FROM fetches ORDER BY id DESC LIMIT 40",
         )?;
         let rows = st
             .query_map([], |r| {
@@ -147,6 +203,10 @@ impl Db {
                     status: r.get(5)?,
                     error: r.get(6)?,
                     created: r.get(7)?,
+                    kind: r.get(8)?,
+                    info: r.get(9)?,
+                    files: None,
+                    opts: None,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
