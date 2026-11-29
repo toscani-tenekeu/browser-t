@@ -8,6 +8,7 @@ mod input;
 mod net;
 mod netmeter;
 mod stream;
+mod torrent;
 mod video;
 mod ws;
 
@@ -157,6 +158,9 @@ async fn serve(cfg: config::Config) -> Result<()> {
         .route("/api/video/{id}", get(video::status))
         .route("/api/video/{id}/live", get(video::live))
         .route("/api/library", get(video::library))
+        .route("/api/search", get(video::search))
+        .route("/api/rthumb", get(video::rthumb))
+        .route("/api/torrent", post(torrent::start).layer(axum::extract::DefaultBodyLimit::max(12 << 20)))
         .route("/api/thumb/{name}", get(video::thumb))
         .route("/ws", get(ws::handler))
         .with_state(app);

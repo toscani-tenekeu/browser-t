@@ -21,22 +21,26 @@
 </div>
 
 <div id="bar" class="bar">
-  <section class="grp" aria-label="Your connection">
-    <div class="blk" title="Round trip between this device and the server">
-      <span class="cap">Ping</span><span class="val" id="stat"><i class="dot"></i><span id="rtt">–</span></span>
+  <div class="bstat" id="stat" title="Ping to the server · frames per second · bandwidth of the browser stream">
+    <i class="dot"></i><span id="rtt">–</span><span class="sep">·</span><span id="sfps">–</span><span class="u">fps</span><span class="sep">·</span><span id="smbps">–</span>
+  </div>
+  <div class="bstat dim" id="month" title="Server data used this month"><span id="mlabel">Month</span><span>↓ <span id="mrx">–</span></span><span>↑ <span id="mtx">–</span></span><span id="mtot" hidden></span></div>
+  <span class="bdiv"></span>
+  <button id="hd" class="bbtn accent" aria-haspopup="true" title="Watch videos in full quality on this device"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M5 3.2v9.6l7.6-4.8z" fill="currentColor"/></svg><span>Watch</span></button>
+  <div id="hdmenu" class="menu hdmenu" hidden>
+    <div class="hdq" role="group" aria-label="Quality">
+      <button data-h="0" title="Measures your connection and picks the best quality that fits">Auto</button><button data-h="1080">1080p</button><button data-h="720">720p</button><button data-h="480">480p</button>
     </div>
-    <div class="blk" title="Video you are receiving right now">
-      <span class="cap">Stream</span><span class="val"><span id="sfps">–</span> fps · <span id="smbps">–</span></span>
-    </div>
-  </section>
-  <section class="grp" aria-label="Server bandwidth">
-    <div class="blk" id="month" title="Server data used this month (download / upload)">
-      <span class="cap" id="mlabel">Server this month</span><span class="val"><span class="dn">↓</span> <span id="mrx">–</span> <span class="up">↑</span> <span id="mtx">–</span> <span class="tot">Σ <span id="mtot">–</span></span></span>
-    </div>
-  </section>
-  <section class="grp" aria-label="Stream settings">
-    <label class="blk" title="Highest bandwidth the stream may use. It lowers itself automatically when your connection struggles.">
-      <span class="cap">Quality</span>
+    <button id="hdtab">Video in this tab</button>
+    <button id="hdclip">Link copied in the browser<span id="hdcliptext" class="hint">Right-click a post, then "Copy link"</span></button>
+    <button id="hdlib">My videos and search</button>
+  </div>
+  <button id="dl" class="ibtn" title="Downloads and torrents" aria-label="Downloads and torrents"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8 2.5v7.5M4.8 7 8 10.2 11.2 7M3 12.5h10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <button id="meterbtn" class="ibtn" aria-pressed="true" title="Speed meter" aria-label="Speed meter"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 11.5a5.5 5.5 0 1 1 11 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="m8 11.5 2.6-3.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+  <button id="fs" class="ibtn" title="Full screen" aria-label="Full screen"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <button id="more" class="ibtn" aria-haspopup="true" title="Settings" aria-label="Settings"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="4.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="6" cy="11.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
+  <div id="menu" class="menu settings" hidden>
+    <label title="Highest bandwidth the browser stream may use. It lowers itself when your connection struggles.">Quality
       <select id="q">
         <option value="3000">Data saver · 3 Mbps</option>
         <option value="6000">Good · 6 Mbps</option>
@@ -45,9 +49,8 @@
         <option value="25000">Maximum · 25 Mbps</option>
       </select>
     </label>
-    <label class="blk"><span class="cap">FPS</span><select id="fps"><option>30</option><option>60</option></select></label>
-    <label class="blk" title="Match the remote screen to this window, pixel for pixel. Chrome restarts and reopens your tabs.">
-      <span class="cap">Screen</span>
+    <label>Frame rate <select id="fps"><option value="30">30 fps</option><option value="60">60 fps</option></select></label>
+    <label title="Match the remote screen to this window, pixel for pixel. Chrome restarts and reopens your tabs.">Screen
       <select id="res">
         <option value="fit">Match this window</option>
         <option value="1280x720">1280 × 720</option>
@@ -55,23 +58,7 @@
         <option value="1920x1080">1920 × 1080</option>
       </select>
     </label>
-  </section>
-  <section class="grp actions" aria-label="Actions">
-  <button id="hd" class="accent" aria-haspopup="true" title="Watch videos in full quality on this device">Watch in HD ▾</button>
-  <div id="hdmenu" class="menu hdmenu" hidden>
-    <div class="hdq" role="group" aria-label="Quality">
-      <button data-h="0" title="Measures your connection and picks the best quality that fits">Auto</button><button data-h="1080">1080p</button><button data-h="720">720p</button><button data-h="480">480p</button>
-    </div>
-    <button id="hdtab">Video in this tab</button>
-    <button id="hdclip">Link copied in the browser<span id="hdcliptext" class="hint">Right-click a post, then "Copy link"</span></button>
-    <button id="hdlib">My videos</button>
-  </div>
-  <button id="meterbtn" aria-pressed="true">Speed</button>
-  <button id="dl">Downloads</button>
-  <button id="fs">Full screen</button>
-  <button id="more" aria-haspopup="true" aria-label="More">⋯</button>
-  </section>
-  <div id="menu" class="menu" hidden>
+    <hr>
     <button id="restart">Restart Chrome</button>
     <button id="logout">Sign out</button>
   </div>
@@ -86,6 +73,13 @@
     <button type="submit">Fetch</button>
   </form>
   <p id="ferr" class="err small"></p>
+  <h3 class="psec">Torrent <span class="muted small">· video files only</span></h3>
+  <form id="tform" class="tform">
+    <input id="tlink" type="text" placeholder="Magnet link or .torrent address" autocomplete="off">
+    <button type="submit">Download</button>
+  </form>
+  <label class="tpick">or choose a .torrent file<input id="tfile" type="file" accept=".torrent,application/x-bittorrent"></label>
+  <p id="terr" class="err small"></p>
   <ul id="jobs" class="list"></ul>
   <ul id="files" class="list"></ul>
 </aside>
@@ -93,10 +87,17 @@
   <header class="whead">
     <button id="pclose" class="wback" title="Back to the browser (Esc)">← Browser</button>
     <span class="wbrand">Watch</span>
-    <span class="grow"></span>
+    <form id="wsform" class="wsearch" role="search">
+      <input id="wsearch" type="search" placeholder="Search YouTube and your videos" autocomplete="off" aria-label="Search videos">
+      <button type="submit" aria-label="Search"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
+    </form>
     <span id="wserver" class="wserver"></span>
   </header>
-  <div class="wmain">
+  <section id="wresults" class="wresults" hidden>
+    <div id="wrlocal"></div>
+    <div id="wryt"></div>
+  </section>
+  <div class="wmain" id="wmain">
     <section class="wleft">
       <div class="wstage">
         <video id="pvideo" controls playsinline preload="auto"></video>
