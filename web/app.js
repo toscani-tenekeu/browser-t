@@ -971,6 +971,9 @@ function startGated(src, need, msg) {
 function note(text) { const n = $("wnote"); n.textContent = text; n.hidden = false; clearTimeout(note.t); note.t = setTimeout(() => { n.hidden = true; }, 5000); }
 setInterval(() => {
   if (!watching || !gate.holding) return;
+  // Safety: never stay stuck waiting; after 8 s, play with what is there.
+  gate.since = gate.since || Date.now();
+  if (Date.now() - gate.since > 8000) { gate.need = 0.5; }
   const a = ahead();
   const need = gate.need;
   if (a >= need || (isFinite(pvideo.duration) && pvideo.currentTime + a >= pvideo.duration - 0.5)) {
@@ -981,9 +984,13 @@ setInterval(() => {
     $("psub").textContent = `${a.toFixed(1)} s of ${need} s loaded`;
   }
 }, 250);
-pvideo.addEventListener("playing", () => { $("pwait").hidden = true; gate.holding = false; });
+pvideo.addEventListener("playing", () => { $("pwait").hidden = true; gate.holding = false; gate.since = 0; });
+pvideo.addEventListener("canplay", () => { if (!mse && gate.want && pvideo.paused) pvideo.play().catch(() => {}); });
 pvideo.addEventListener("waiting", () => {
   if (!watching || !gate.want || pvideo.seeking) return;
+  // Saved files: Chrome stops downloading while paused, so never pause to wait;
+  // just show the spinner and let the browser's own buffering resume playback.
+  if (!mse) { showWait("Buffering…", "", null, true); return; }
   // Ran out of video: hold until a comfortable buffer is back instead of stuttering.
   const now = Date.now();
   stalls = stalls.filter((t) => now - t < 60000);
@@ -1024,9 +1031,9 @@ function playFile(name, meta, fromLive = false) {
   $("wdel").hidden = false;
   if (!fromLive) { $("wserver").textContent = "Saved on the server"; showWait("Loading…", "", null, true); }
   if (meta && meta.thumb) { $("wposter").src = `/api/thumb/${enc(name)}`; $("wposter").hidden = false; }
-  gate.need = 2; gate.want = wasPlaying; gate.holding = true;
+  gate.need = 0; gate.want = wasPlaying; gate.holding = false;
   stopMse();
-  pvideo.autoplay = false;
+  pvideo.autoplay = wasPlaying;
   pvideo.playbackRate = +(localStorage.getItem("bt-rate") || 1);
   pvideo.src = src + "?inline=1";
   pvideo.addEventListener("loadedmetadata", () => {
