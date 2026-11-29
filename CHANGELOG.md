@@ -4,9 +4,10 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-29
+
 ### Fixed
 - Quality menu: simpler and cleaner, with a short note for files that only have their original quality.
-
 ## [0.5.0] - 2026-11-29
 
 ### Added
