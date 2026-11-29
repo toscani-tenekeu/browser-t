@@ -55,6 +55,8 @@ function show(text, button, sub = "") {
   $("ovspin").hidden = !!button;
   $("ovicon").hidden = !button;
   ovbtn.hidden = !button;
+  // Plain loading: just the spinner and a word, no card. The card is only for messages that need a click.
+  overlay.querySelector(".ovbox").classList.toggle("plain", !button);
   if (button) ovbtn.textContent = typeof button === "string" ? button : "Reconnect";
   overlay.hidden = false;
 }
@@ -1062,9 +1064,16 @@ pvideo.addEventListener("playing", () => { $("pwait").hidden = true; gate.holdin
 pvideo.addEventListener("canplay", () => { if (!mse && gate.want && pvideo.paused) pvideo.play().catch(() => {}); });
 pvideo.addEventListener("waiting", () => {
   if (!watching || !gate.want || pvideo.seeking) return;
-  // Saved files: Chrome stops downloading while paused, so never pause to wait;
-  // just show the spinner and let the browser's own buffering resume playback.
-  if (!mse) { showWait("Buffering…", "", null, true); return; }
+  // The video player shows its own buffering spinner: add nothing over it, and never pause
+  // (the page keeps downloading MSE streams anyway; Chrome stops downloading a paused file).
+  if (!mse) return;
+  if (job && job.broadcast) {
+    const now = Date.now();
+    stalls = stalls.filter((t) => now - t < 60000);
+    stalls.push(now);
+    if (stalls.length >= 2) stepDown();
+  }
+  return;
   // Ran out of video: hold until a comfortable buffer is back instead of stuttering.
   const now = Date.now();
   stalls = stalls.filter((t) => now - t < 60000);
