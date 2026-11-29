@@ -4,6 +4,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
 ### Added
 - "Play in the stream": play a saved video on the server through the adaptive browser stream. It's lighter for slow connections and never buffers.
 - The speed meter also shows on the watch page, with the video's own download speed.
@@ -32,7 +34,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 ### Added
 - First release: remote Chrome over WebRTC, server-side downloads and one-password sign-in.
 
-[Unreleased]: https://github.com/toscani-tenekeu/browser-t/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/toscani-tenekeu/browser-t/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/toscani-tenekeu/browser-t/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/toscani-tenekeu/browser-t/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/toscani-tenekeu/browser-t/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/toscani-tenekeu/browser-t/releases/tag/v0.1.0
