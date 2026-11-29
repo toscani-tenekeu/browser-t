@@ -4,6 +4,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-29
+
 ### Added
 - Quality menu on the watch page, from 144p to 4K, for videos from YouTube, Twitch, TikTok and similar sites. It switches without stopping playback.
 
@@ -26,6 +28,7 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 ### Added
 - First release: remote Chrome over WebRTC, server-side downloads and one-password sign-in.
 
-[Unreleased]: https://github.com/toscani-tenekeu/browser-t/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/toscani-tenekeu/browser-t/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/toscani-tenekeu/browser-t/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/toscani-tenekeu/browser-t/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/toscani-tenekeu/browser-t/releases/tag/v0.1.0
