@@ -44,6 +44,7 @@ pub struct App {
     pub next_viewer: AtomicU64,
     pub http: reqwest::Client,
     pub fetches: files::Fetches,
+    pub videos: video::Jobs,
 }
 
 #[derive(Embed)]
@@ -130,6 +131,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         next_viewer: AtomicU64::new(0),
         http,
         fetches: files::Fetches::default(),
+        videos: video::Jobs::default(),
     });
     tokio::spawn(files::janitor(app.clone()));
     netmeter::spawn(app.db.clone(), app.events.clone());
@@ -151,6 +153,10 @@ async fn serve(cfg: config::Config) -> Result<()> {
         .route("/api/fetches", get(files::fetch_list))
         .route("/api/fetches/{id}", delete(files::fetch_cancel))
         .route("/api/video", post(video::start))
+        .route("/api/video/{id}", get(video::status))
+        .route("/api/video/{id}/live", get(video::live))
+        .route("/api/library", get(video::library))
+        .route("/api/thumb/{name}", get(video::thumb))
         .route("/ws", get(ws::handler))
         .with_state(app);
 

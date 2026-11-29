@@ -11,7 +11,7 @@ apt-get update -qq || true
 apt-get install -y --no-install-recommends -qq curl ca-certificates gnupg xvfb xauth pulseaudio iptables iproute2 \
   build-essential pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev \
   gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly \
-  gstreamer1.0-nice gstreamer1.0-x gstreamer1.0-pulseaudio ffmpeg nodejs fonts-noto-core fonts-noto-color-emoji fonts-liberation
+  gstreamer1.0-nice gstreamer1.0-x gstreamer1.0-pulseaudio ffmpeg nodejs python3-venv fonts-noto-core fonts-noto-color-emoji fonts-liberation
 
 if ! command -v google-chrome-stable >/dev/null 2>&1; then
   echo "==> Google Chrome"
@@ -24,6 +24,9 @@ fi
 echo "==> yt-dlp (for Watch in HD)"
 curl -fsSL -o /usr/local/bin/yt-dlp https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux
 chmod 0755 /usr/local/bin/yt-dlp
+
+echo "==> Streamlink (Twitch live without ads)"
+python3 -m venv /opt/streamlink && /opt/streamlink/bin/pip install -q --upgrade pip streamlink && ln -sf /opt/streamlink/bin/streamlink /usr/local/bin/streamlink || echo "Streamlink not installed; Twitch live still works, ads included"
 
 echo "==> Build"
 if ! command -v cargo >/dev/null 2>&1; then

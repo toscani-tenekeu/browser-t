@@ -110,7 +110,10 @@ pub async fn serve(
 
 pub async fn delete(_: Authed, State(app): State<Arc<App>>, Path(name): Path<String>) -> StatusCode {
     match file_path(&app, &name) {
-        Some(p) if std::fs::remove_file(&p).is_ok() => StatusCode::NO_CONTENT,
+        Some(p) if std::fs::remove_file(&p).is_ok() => {
+            crate::video::remove_meta(&app, &name);
+            StatusCode::NO_CONTENT
+        }
         _ => StatusCode::NOT_FOUND,
     }
 }
@@ -171,7 +174,7 @@ pub async fn fetch_cancel(_: Authed, State(app): State<Arc<App>>, Path(id): Path
     }
 }
 
-fn sanitize(name: &str) -> String {
+pub fn sanitize(name: &str) -> String {
     let s: String = name
         .chars()
         .map(|c| if c == '/' || c == '\\' || c.is_control() || c == ':' { '_' } else { c })
@@ -297,9 +300,11 @@ pub async fn janitor(app: Arc<App>) {
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 for e in rd.flatten() {
                     let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|a| a > max_age).unwrap_or(false);
-                    if old {
+                    let is_file = e.metadata().map(|m| m.is_file()).unwrap_or(false);
+                    if old && is_file {
                         info!("removing old download {:?}", e.file_name());
                         let _ = std::fs::remove_file(e.path());
+                        crate::video::remove_meta(&app, &e.file_name().to_string_lossy());
                     }
                 }
             }

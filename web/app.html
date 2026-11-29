@@ -17,7 +17,7 @@
 
 <div id="meter" class="meter" title="Drag to move" aria-live="off">
   <div class="mrow"><span class="mk">Server</span><span class="mv">↓ <span id="srx">–</span></span><span class="mv">↑ <span id="stx">–</span></span></div>
-  <div class="mrow"><span class="mk">You</span><span class="mv">↓ <span id="yrx">–</span></span><span class="mv" id="yping">–</span></div>
+  <div class="mrow"><span class="mk">You</span><span class="mv">↓ <span id="yrx">–</span></span><span class="mv">↑ <span id="ytx">–</span></span></div>
 </div>
 
 <div id="bar" class="bar">
@@ -57,11 +57,14 @@
     </label>
   </section>
   <section class="grp actions" aria-label="Actions">
-  <button id="hd" class="accent" aria-haspopup="true" title="Play the video of the open tab in full quality on this device">Watch in HD ▾</button>
+  <button id="hd" class="accent" aria-haspopup="true" title="Watch videos in full quality on this device">Watch in HD ▾</button>
   <div id="hdmenu" class="menu hdmenu" hidden>
-    <button data-h="1080">1080p · best quality</button>
-    <button data-h="720">720p · lighter</button>
-    <button data-h="480">480p · slow connection</button>
+    <div class="hdq" role="group" aria-label="Quality">
+      <button data-h="1080">1080p</button><button data-h="720">720p</button><button data-h="480">480p</button>
+    </div>
+    <button id="hdtab">Video in this tab</button>
+    <button id="hdclip">Link copied in the browser<span id="hdcliptext" class="hint">Right-click a post, then "Copy link"</span></button>
+    <button id="hdlib">My videos</button>
   </div>
   <button id="meterbtn" aria-pressed="true">Speed</button>
   <button id="dl">Downloads</button>
@@ -86,19 +89,42 @@
   <ul id="jobs" class="list"></ul>
   <ul id="files" class="list"></ul>
 </aside>
-<div id="player" class="player" hidden>
-  <header class="phead">
-    <span id="ptitle" class="ptitle">Watch in HD</span>
-    <a id="psave" class="pbtn" hidden>Save to this device</a>
-    <button id="pclose" class="pbtn" title="Close (Esc)">Close</button>
+<div id="player" class="watch" hidden>
+  <header class="whead">
+    <button id="pclose" class="wback" title="Back to the browser (Esc)">← Browser</button>
+    <span class="wbrand">Watch</span>
+    <span class="grow"></span>
+    <span id="wserver" class="wserver"></span>
   </header>
-  <div class="pbody">
-    <video id="pvideo" controls playsinline preload="auto"></video>
-    <div id="pwait" class="pwait">
-      <p id="pmsg">Reading the address of the open tab…</p>
-      <div class="prog"><i id="pbar"></i></div>
-      <p id="psub" class="muted small"></p>
-    </div>
+  <div class="wmain">
+    <section class="wleft">
+      <div class="wstage">
+        <video id="pvideo" controls playsinline preload="auto"></video>
+        <div id="pwait" class="pwait" hidden>
+          <img id="wposter" alt="" hidden>
+          <div class="pwbox"><div class="spin" id="pspin"></div><p id="pmsg"></p><div class="prog"><i id="pbar"></i></div><p id="psub" class="small"></p></div>
+        </div>
+        <div id="wosd" class="wosd" hidden></div>
+      </div>
+      <h1 id="wtitle" class="wtitle"></h1>
+      <div class="wrow">
+        <div class="wchan"><span id="wavatar" class="wavatar"></span><div><a id="wchan" target="_blank" rel="noopener"></a><div id="wsite" class="wsub"></div></div></div>
+        <span class="grow"></span>
+        <a id="psave" class="wpill" hidden>Save to this device</a>
+        <a id="wopen" class="wpill" target="_blank" rel="noopener" hidden>Original page</a>
+        <button id="wdel" class="wpill" hidden>Delete</button>
+      </div>
+      <div id="wdescbox" class="wdesc" hidden>
+        <div id="wstats" class="wstats"></div>
+        <div id="wdesc" class="wdesctext"></div>
+        <button id="wmore" class="wmore">Show more</button>
+      </div>
+      <p class="whelp">K or Space: play/pause · J / L: 10 s back/forward · ← / →: 5 s · ↑ / ↓: volume · F: full screen · M: mute · 0–9: jump · &lt; / &gt;: speed · Esc: back to the browser</p>
+    </section>
+    <aside class="wside">
+      <h2>Your videos</h2>
+      <ul id="wlist" class="wlist"></ul>
+    </aside>
   </div>
 </div>
 <script src="/assets/app.js"></script>
