@@ -81,6 +81,12 @@ impl ClipHandle {
         ok.is_ok()
     }
 
+    /// Last text copied inside the remote browser, if any.
+    pub fn remote_text(&self) -> Option<String> {
+        let rm = self.remote.lock().unwrap();
+        (rm.0 > 0 && !rm.1.trim().is_empty()).then(|| rm.1.clone())
+    }
+
     /// Counter of remote copies; compare before and after to see a new copy.
     pub fn remote_seq(&self) -> u64 {
         self.remote.lock().unwrap().0

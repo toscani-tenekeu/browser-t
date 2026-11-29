@@ -1,38 +1,148 @@
-//! "Watch in HD": fetch the original video of a page with yt-dlp at server speed, then the viewer
-//! plays the file in their own browser's player (buffered, full quality, no live re-encoding).
+//! "Watch in HD": fetch the original video of a page with yt-dlp at server speed and let the viewer
+//! play it in their own browser's player.
+//!
+//! To start fast, the video and audio streams download in parallel (yt-dlp, full speed) while
+//! ffmpeg follows the growing files and writes a fragmented MP4 that the browser plays right away
+//! (`/api/video/{id}/live`). When the download ends, a normal MP4 with full seeking replaces it.
 use crate::auth::Authed;
 use crate::input::InEv;
 use crate::{files, net, App};
-use anyhow::{bail, Context, Result};
-use axum::extract::State;
-use axum::http::StatusCode;
+use anyhow::{anyhow, bail, Context, Result};
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path as FsPath, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-#[derive(Deserialize)]
-pub struct VideoReq {
-    /// Page URL; when missing, the address of the tab open in the remote browser is used.
-    url: Option<String>,
-    /// Highest picture height: 480, 720, 1080 or 1440.
-    height: Option<u32>,
+/// What the watch page shows about a video. Saved next to the file as `.meta/<file>.json`.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct Meta {
+    pub title: String,
+    pub uploader: Option<String>,
+    pub channel_url: Option<String>,
+    pub site: Option<String>,
+    pub webpage_url: Option<String>,
+    pub duration: Option<f64>,
+    pub view_count: Option<u64>,
+    pub like_count: Option<u64>,
+    pub upload_date: Option<String>,
+    pub description: Option<String>,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub fps: Option<f64>,
+    pub vcodec: Option<String>,
+    /// File name of the saved thumbnail inside `.meta/`.
+    pub thumb: Option<String>,
+    pub fetched_at: i64,
+}
+
+#[derive(Clone, Serialize, Default)]
+pub struct JobState {
+    /// info | downloading | finishing | done | failed
+    pub status: String,
+    pub error: Option<String>,
+    pub meta: Option<Meta>,
+    pub done: u64,
+    pub size: u64,
+    /// The live (fragmented) stream can be played.
+    pub live: bool,
+    /// Final file name in the downloads folder.
+    pub file: Option<String>,
+    /// A live broadcast (Twitch, YouTube Live): played straight from the source, not saved.
+    pub is_live: bool,
+}
+
+#[derive(Clone)]
+struct LiveSrc {
+    /// Stream (HLS) address chosen by yt-dlp, and the HTTP headers it needs.
+    url: String,
+    headers: Vec<(String, String)>,
+    /// Channel page, for Streamlink.
+    page: String,
+    twitch: bool,
+    height: u32,
+}
+
+#[derive(Default)]
+pub struct Jobs(Mutex<HashMap<i64, Arc<Job>>>);
+
+pub struct Job {
+    state: Mutex<JobState>,
+    live_path: PathBuf,
+    /// ffmpeg has finished writing the live stream.
+    live_done: std::sync::atomic::AtomicBool,
+    /// For live broadcasts: where and how to read the stream.
+    live_src: Mutex<Option<LiveSrc>>,
+}
+
+impl Job {
+    fn set(&self, f: impl FnOnce(&mut JobState)) {
+        f(&mut self.state.lock().unwrap());
+    }
+    fn get(&self) -> JobState {
+        self.state.lock().unwrap().clone()
+    }
+}
+
+impl Jobs {
+    fn get(&self, id: i64) -> Option<Arc<Job>> {
+        self.0.lock().unwrap().get(&id).cloned()
+    }
 }
 
 fn bad(msg: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": msg}))).into_response()
 }
 
+pub fn meta_dir(app: &App) -> PathBuf {
+    app.cfg.downloads().join(".meta")
+}
+
+/// Remove a video's saved metadata and thumbnail.
+pub fn remove_meta(app: &App, file: &str) {
+    let dir = meta_dir(app);
+    if let Some(m) = read_meta(app, file) {
+        if let Some(t) = m.thumb {
+            let _ = std::fs::remove_file(dir.join(t));
+        }
+    }
+    let _ = std::fs::remove_file(dir.join(format!("{file}.json")));
+}
+
+fn read_meta(app: &App, file: &str) -> Option<Meta> {
+    let b = std::fs::read(meta_dir(app).join(format!("{file}.json"))).ok()?;
+    serde_json::from_slice(&b).ok()
+}
+
+#[derive(Deserialize)]
+pub struct VideoReq {
+    /// "tab" (address of the open tab), "clipboard" (last link copied in the remote browser) or "url".
+    source: Option<String>,
+    url: Option<String>,
+    /// Highest picture height: 480, 720, 1080 or 1440.
+    height: Option<u32>,
+}
+
 pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<VideoReq>) -> Response {
-    let url = match req.url.filter(|u| !u.trim().is_empty()) {
-        Some(u) => u.trim().to_string(),
-        None => {
+    let source = req.source.as_deref().unwrap_or(if req.url.is_some() { "url" } else { "tab" });
+    let url = match source {
+        "url" => req.url.unwrap_or_default().trim().to_string(),
+        "clipboard" => match app.clip.remote_text() {
+            Some(t) => t.trim().to_string(),
+            None => return bad("Nothing was copied in the browser yet. Right-click a video or post and choose \"Copy link\"."),
+        },
+        _ => {
             // Copy the address bar of the remote Chrome and read it from the clipboard.
             let seq = app.clip.remote_seq();
             app.input.send(InEv::CopyUrl);
@@ -42,17 +152,19 @@ pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<Video
             }
         }
     };
-    let Ok(parsed) = reqwest::Url::parse(&url) else { return bad("The open tab is not a web page with a video.") };
+    let Ok(parsed) = reqwest::Url::parse(&url) else {
+        return bad(if source == "clipboard" { "The copied text is not a link." } else { "The open tab is not a web page with a video." });
+    };
     if !net::url_allowed(&parsed) {
         return bad("Only public http and https pages can be used.");
     }
     let dir = app.cfg.downloads();
     if files::free_bytes(&dir) < app.cfg.min_free_bytes {
-        return bad("The server is low on disk space. Delete some files first.");
+        return bad("The server is low on disk space. Delete some videos first.");
     }
     let room = app.cfg.quota_bytes.saturating_sub(files::used_bytes(&dir));
     if room < 50 << 20 {
-        return bad("The download quota is full. Delete some files first.");
+        return bad("The download quota is full. Delete some videos first.");
     }
     let height = match req.height.unwrap_or(1080) {
         h if h <= 480 => 480,
@@ -64,118 +176,544 @@ pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<Video
         Ok(id) => id,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    let tmp = dir.join(".yt-tmp").join(id.to_string());
+    let job = Arc::new(Job {
+        state: Mutex::new(JobState { status: "info".into(), ..Default::default() }),
+        live_path: tmp.join("live.mp4"),
+        live_done: Default::default(),
+        live_src: Mutex::new(None),
+    });
+    app.videos.0.lock().unwrap().insert(id, job.clone());
     let token = CancellationToken::new();
     app.fetches.insert(id, token.clone());
     let app2 = app.clone();
+    let url2 = parsed.to_string();
     tokio::spawn(async move {
-        match run(&app2, id, parsed.as_str(), height, room, token).await {
+        let r = run(&app2, &job, id, &url2, height, room, &tmp, token).await;
+        match r {
             Ok(()) => app2.db.fetch_finish(id, "done", None),
             Err(e) => {
-                warn!("video {id}: {e:#}");
-                app2.db.fetch_finish(id, "failed", Some(&e.to_string()));
+                let msg = e.to_string();
+                warn!("video {id}: {msg}");
+                job.set(|s| {
+                    s.status = "failed".into();
+                    s.error = Some(msg.clone());
+                });
+                app2.db.fetch_finish(id, "failed", Some(&msg));
+                let _ = tokio::fs::remove_dir_all(&tmp).await;
             }
         }
+        let is_live = job.get().is_live;
+        if !is_live {
+            job.live_done.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         app2.fetches.remove(id);
+        // Keep the job for a while so an open player can finish switching (hours for a broadcast).
+        let app3 = app2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(if is_live { 6 * 3600 } else { 600 })).await;
+            app3.videos.0.lock().unwrap().remove(&id);
+            let _ = tokio::fs::remove_dir_all(&tmp).await;
+        });
     });
     Json(serde_json::json!({"id": id, "url": url})).into_response()
 }
 
-async fn run(app: &App, id: i64, url: &str, height: u32, room: u64, token: CancellationToken) -> Result<()> {
-    let dir = app.cfg.downloads();
-    let tmp = dir.join(".yt-tmp");
-    let _ = std::fs::create_dir_all(&tmp);
+/// Codecs every browser plays (AV1, VP9, H.264); H.265/HEVC only as a last resort.
+const FORMAT: &str = "bv*[vcodec~='^(av01|vp0?9|avc1|h264)']+ba/b[vcodec~='^(av01|vp0?9|avc1|h264)']/bv*+ba/b";
+
+fn ytdlp() -> Command {
+    let mut c = Command::new(std::env::var("BT_YTDLP").unwrap_or_else(|_| "yt-dlp".into()));
+    c.args(["--no-playlist", "--no-warnings", "--js-runtimes", "node"]);
+    c
+}
+
+fn friendly(err: &str) -> String {
+    let msg = err.trim_start_matches("ERROR: ").trim();
+    let low = msg.to_lowercase();
+    if low.contains("unsupported url") {
+        "No video was found at this address. On a feed, right-click the post, choose \"Copy link\", then use \"Link copied in the browser\".".into()
+    } else if low.contains("login") || low.contains("sign in") || low.contains("cookies") || low.contains("private") {
+        format!("This site wants you to be signed in. Sign in once inside the remote browser, then try again. ({})", msg.chars().take(120).collect::<String>())
+    } else if low.contains("larger than max-filesize") {
+        "The video is larger than the remaining download quota.".into()
+    } else if low.contains("offline") || low.contains("not currently live") || low.contains("will begin") || low.contains("premieres") {
+        "This channel is not live right now.".into()
+    } else if msg.is_empty() {
+        "The video could not be fetched.".into()
+    } else {
+        msg.chars().take(220).collect()
+    }
+}
+
+/// Number from a JSON value that may be an int or a float.
+fn num(v: &Value) -> Option<f64> {
+    v.as_f64()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, room: u64, tmp: &FsPath, token: CancellationToken) -> Result<()> {
+    tokio::fs::create_dir_all(tmp).await?;
+    let cookies = format!("chrome:{}", app.cfg.profile().display());
+    let sort = format!("res:{height},fps,proto,vcodec,ch:2,acodec:aac");
     app.db.fetch_update(id, "Getting video information…", None, 0);
     info!("video {id}: {url} (up to {height}p)");
-    let mut child = Command::new(std::env::var("BT_YTDLP").unwrap_or_else(|_| "yt-dlp".into()))
-        .args(["--no-playlist", "--newline", "--progress", "--quiet", "--no-warnings", "--no-mtime"])
-        .args(["--js-runtimes", "node"])
-        .arg("--cookies-from-browser")
-        .arg(format!("chrome:{}", app.cfg.profile().display()))
-        // Direct files only (no HLS), best codec first (AV1, VP9, then H.264), stereo AAC audio.
-        .args(["-f", "bv*[protocol=https]+ba[protocol=https][audio_channels<=2]/bv*[protocol=https]+ba[protocol=https]/b[protocol=https]/b"])
-        .args(["-S", &format!("res:{height},fps,vcodec,ch:2,acodec:aac")])
-        .args(["--merge-output-format", "mp4"])
-        .args(["--max-filesize", &room.to_string()])
-        .arg("-P")
-        .arg(&dir)
-        .arg("-P")
-        .arg(format!("temp:{}", tmp.display()))
-        .args(["-o", "%(title).120B [%(id)s].%(ext)s", "--windows-filenames"])
-        .args(["--progress-template", "download:BT %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"])
-        .args(["--print", "before_dl:BTNAME %(title).120B"])
-        .args(["--print", "after_move:BTFILE %(filepath)s"])
-        .arg("--")
-        .arg(url)
-        .stdout(Stdio::piped())
+
+    // 1. Extract information and pick the formats.
+    let out = tokio::select! {
+        o = ytdlp()
+            .args(["-J", "--cookies-from-browser", &cookies, "-f", FORMAT, "-S", &sort, "--", url])
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output() => o.context("yt-dlp is not installed")?,
+        _ = token.cancelled() => bail!("cancelled"),
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let line = err.lines().rev().find(|l| l.starts_with("ERROR")).unwrap_or(err.lines().last().unwrap_or(""));
+        bail!(friendly(line));
+    }
+    let info: Value = serde_json::from_slice(&out.stdout).map_err(|_| anyhow!(friendly("")))?;
+    if info.get("_type").and_then(|t| t.as_str()) == Some("playlist") {
+        bail!("This address is a list of videos. Open one video and try again.");
+    }
+    let title = info["title"].as_str().unwrap_or("Video").chars().take(150).collect::<String>();
+    let vid = info["id"].as_str().unwrap_or("video").to_string();
+    let formats: Vec<Value> = match info["requested_formats"].as_array() {
+        Some(a) if !a.is_empty() => a.clone(),
+        _ => vec![info.clone()],
+    };
+    let mut meta = Meta {
+        title: title.clone(),
+        uploader: info["uploader"].as_str().or(info["channel"].as_str()).map(String::from),
+        channel_url: info["channel_url"].as_str().or(info["uploader_url"].as_str()).map(String::from),
+        site: info["extractor_key"].as_str().map(String::from),
+        webpage_url: info["webpage_url"].as_str().map(String::from),
+        duration: num(&info["duration"]),
+        view_count: info["view_count"].as_u64(),
+        like_count: info["like_count"].as_u64(),
+        upload_date: info["upload_date"].as_str().map(String::from),
+        description: info["description"].as_str().map(|d| d.chars().take(5000).collect()),
+        width: info["width"].as_u64(),
+        height: info["height"].as_u64(),
+        fps: num(&info["fps"]),
+        vcodec: info["vcodec"].as_str().map(String::from),
+        thumb: None,
+        fetched_at: crate::db::now(),
+    };
+    // A live broadcast: play the original stream through the server, without saving it.
+    if info["is_live"].as_bool() == Some(true) {
+        let f = &formats[0];
+        let src = f["manifest_url"].as_str().filter(|_| formats.len() == 1 && f["protocol"].as_str().map(|p| p.starts_with("m3u8")).unwrap_or(false))
+            .or(f["url"].as_str())
+            .ok_or_else(|| anyhow!("This live stream can't be played."))?;
+        let src = if formats.len() == 1 { f["url"].as_str().unwrap_or(src) } else { src };
+        let headers: Vec<(String, String)> = f["http_headers"].as_object()
+            .or(info["http_headers"].as_object())
+            .map(|h| h.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect())
+            .unwrap_or_default();
+        let site = info["extractor_key"].as_str().unwrap_or("").to_lowercase();
+        *job.live_src.lock().unwrap() = Some(LiveSrc {
+            url: src.to_string(),
+            headers,
+            page: info["webpage_url"].as_str().unwrap_or(url).to_string(),
+            twitch: site.starts_with("twitch"),
+            height,
+        });
+        meta.duration = None;
+        job.set(|s| {
+            s.status = "live".into();
+            s.is_live = true;
+            s.live = true;
+            s.meta = Some(meta.clone());
+        });
+        app.db.fetch_update(id, &format!("{title} (live)"), None, 0);
+        info!("video {id}: live broadcast, playing through the server");
+        return Ok(());
+    }
+    let estimate: u64 = formats.iter().map(|f| f["filesize"].as_u64().or(f["filesize_approx"].as_u64()).unwrap_or(0)).sum();
+    if estimate > room {
+        bail!("The video is larger than the remaining download quota.");
+    }
+    job.set(|s| {
+        s.status = "downloading".into();
+        s.meta = Some(meta.clone());
+        s.size = estimate;
+    });
+    app.db.fetch_update(id, &title, (estimate > 0).then_some(estimate as i64), 0);
+    let info_path = tmp.join("info.json");
+    tokio::fs::write(&info_path, &out.stdout).await?;
+
+    // Thumbnail, in the background.
+    let thumb_url = info["thumbnail"].as_str().map(String::from);
+    let thumb_task = {
+        let http = app.http.clone();
+        let tmp = tmp.to_path_buf();
+        tokio::spawn(async move {
+            let u = thumb_url?;
+            let r = http.get(&u).timeout(Duration::from_secs(15)).send().await.ok()?.error_for_status().ok()?;
+            let ext = match r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+                Some(t) if t.contains("webp") => "webp",
+                Some(t) if t.contains("png") => "png",
+                _ => "jpg",
+            };
+            let b = r.bytes().await.ok()?;
+            if b.len() > 3 << 20 {
+                return None;
+            }
+            let p = tmp.join(format!("thumb.{ext}"));
+            tokio::fs::write(&p, &b).await.ok()?;
+            Some(p)
+        })
+    };
+
+    // AAC inside HLS/MPEG-TS is ADTS and must be converted for MP4.
+    let adts = formats.iter().any(|f| {
+        f["protocol"].as_str().map(|p| p.starts_with("m3u8")).unwrap_or(false)
+            && f["acodec"].as_str().map(|a| a.starts_with("mp4a") || a == "aac").unwrap_or(false)
+    });
+    let bsf: &[&str] = if adts { &["-bsf:a", "aac_adtstoasc"] } else { &[] };
+
+    // 2. Download every format in parallel, each to its own file.
+    let mut parts: Vec<(PathBuf, bool)> = Vec::new(); // (path, has_video)
+    let mut children = Vec::new();
+    let progress: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(vec![(0, 0); formats.len()]));
+    let mut can_live = true;
+    for (i, f) in formats.iter().enumerate() {
+        let fid = f["format_id"].as_str().unwrap_or("best");
+        let ext = f["ext"].as_str().unwrap_or("mp4");
+        let path = tmp.join(format!("p{i}.{ext}"));
+        let has_video = f["vcodec"].as_str().map(|v| v != "none").unwrap_or(true);
+        let proto = f["protocol"].as_str().unwrap_or("");
+        let container = f["container"].as_str().unwrap_or("");
+        // Growing files are only readable from the start for DASH and HLS formats.
+        if !(container.ends_with("_dash") || proto.starts_with("m3u8") || proto.contains("dash")) {
+            can_live = false;
+        }
+        let mut child = ytdlp()
+            .arg("--load-info-json")
+            .arg(&info_path)
+            .args(["--cookies-from-browser", &cookies, "-f", fid, "--no-part", "--newline", "--progress", "--quiet"])
+            .args(["--max-filesize", &room.to_string()])
+            .args(["--progress-template", "download:BT %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"])
+            .arg("-o")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take().unwrap();
+        let prog = progress.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(l)) = lines.next_line().await {
+                if let Some(p) = l.strip_prefix("BT ") {
+                    let v: Vec<u64> = p.split_whitespace().map(|x| x.parse::<f64>().map(|f| f as u64).unwrap_or(0)).collect();
+                    let done = v.first().copied().unwrap_or(0);
+                    let total = v.get(1).copied().filter(|t| *t > 0).or(v.get(2).copied()).unwrap_or(0);
+                    prog.lock().unwrap()[i] = (done, total.max(done));
+                }
+            }
+        });
+        parts.push((path, has_video));
+        children.push(child);
+    }
+
+    // 3. Live stream: ffmpeg follows the growing files and writes fragmented MP4 for the player.
+    let mut live_child = None;
+    if can_live {
+        for _ in 0..150 {
+            if parts.iter().all(|(p, _)| std::fs::metadata(p).map(|m| m.len() > 64 * 1024).unwrap_or(false)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if parts.iter().all(|(p, _)| p.exists()) {
+            let mut c = Command::new("ffmpeg");
+            c.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+            for (p, _) in &parts {
+                c.args(["-follow", "1", "-rw_timeout", "6000000", "-i"]).arg(format!("file:{}", p.display()));
+            }
+            for i in 0..parts.len() {
+                c.args(["-map", &i.to_string()]);
+            }
+            c.args(["-c", "copy"]).args(bsf).args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "-f", "mp4", "-y"])
+                .arg(&job.live_path)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            match c.spawn() {
+                Ok(ch) => {
+                    live_child = Some(ch);
+                    job.set(|s| s.live = true);
+                }
+                Err(e) => warn!("video {id}: live remux not started: {e}"),
+            }
+        }
+    }
+
+    // Progress until all downloads end.
+    let wait_all = async {
+        let mut errs = Vec::new();
+        for mut c in children {
+            let mut stderr = c.stderr.take().unwrap();
+            let mut e = String::new();
+            let _ = stderr.read_to_string(&mut e).await;
+            let st = c.wait().await?;
+            if !st.success() {
+                errs.push(e.lines().rev().find(|l| l.starts_with("ERROR")).unwrap_or(e.lines().last().unwrap_or("")).to_string());
+            }
+        }
+        anyhow::Ok(errs)
+    };
+    tokio::pin!(wait_all);
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let errs = loop {
+        tokio::select! {
+            r = &mut wait_all => break r?,
+            _ = tick.tick() => {
+                let (done, size) = progress.lock().unwrap().iter().fold((0, 0), |a, p| (a.0 + p.0, a.1 + p.1));
+                let size = size.max(estimate);
+                job.set(|s| { s.done = done; s.size = size; });
+                app.db.fetch_update(id, &title, (size > 0).then_some(size as i64), done as i64);
+            }
+            _ = token.cancelled() => {
+                if let Some(mut l) = live_child { let _ = l.kill().await; }
+                bail!("cancelled");
+            }
+        }
+    };
+    if let Some(e) = errs.first() {
+        if let Some(mut l) = live_child {
+            let _ = l.kill().await;
+        }
+        bail!(friendly(e));
+    }
+
+    // 4. Final file with an index at the front, so the player can seek anywhere.
+    job.set(|s| s.status = "finishing".into());
+    let dir = app.cfg.downloads();
+    let base = crate::files::sanitize(&format!("{} [{}]", title.chars().take(120).collect::<String>(), vid));
+    let name = unique(&dir, &format!("{base}.mp4"));
+    let out_path = dir.join(&name);
+    let mut c = Command::new("ffmpeg");
+    c.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    for (p, _) in &parts {
+        c.arg("-i").arg(p);
+    }
+    for i in 0..parts.len() {
+        c.args(["-map", &i.to_string()]);
+    }
+    let st = c
+        .args(["-c", "copy"])
+        .args(bsf)
+        .args(["-movflags", "+faststart", "-y"])
+        .arg(tmp.join("final.mp4"))
+        .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .spawn()
-        .context("yt-dlp is not installed")?;
+        .output()
+        .await?;
+    if !st.status.success() {
+        bail!("The video could not be saved: {}", String::from_utf8_lossy(&st.stderr).lines().last().unwrap_or(""));
+    }
+    tokio::fs::rename(tmp.join("final.mp4"), &out_path).await?;
+    let size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+    for (p, _) in &parts {
+        let _ = tokio::fs::remove_file(p).await;
+    }
 
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let err_task = tokio::spawn(async move {
-        let mut last = String::new();
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            if l.starts_with("ERROR") || last.is_empty() {
-                last = l;
-            }
+    // Save metadata and thumbnail next to the file.
+    let mdir = meta_dir(app);
+    let _ = tokio::fs::create_dir_all(&mdir).await;
+    if let Ok(Some(t)) = thumb_task.await {
+        let ext = t.extension().and_then(|e| e.to_str()).unwrap_or("jpg").to_string();
+        let tname = format!("{name}.{ext}");
+        if tokio::fs::rename(&t, mdir.join(&tname)).await.is_ok() {
+            meta.thumb = Some(tname);
         }
-        last
+    }
+    let _ = tokio::fs::write(mdir.join(format!("{name}.json")), serde_json::to_vec(&meta)?).await;
+
+    app.db.fetch_update(id, &name, Some(size as i64), size as i64);
+    job.set(|s| {
+        s.status = "done".into();
+        s.file = Some(name.clone());
+        s.meta = Some(meta.clone());
+        s.done = size;
+        s.size = size;
     });
+    info!("video {id}: saved {name} ({size} bytes)");
+    // The live writer stops by itself a few seconds after the inputs stop growing.
+    if let Some(mut l) = live_child {
+        let _ = tokio::time::timeout(Duration::from_secs(15), l.wait()).await;
+        let _ = l.kill().await;
+    }
+    Ok(())
+}
 
-    let mut lines = BufReader::new(stdout).lines();
-    let mut title = String::new();
-    let mut file: Option<String> = None;
-    // yt-dlp downloads video then audio; add finished parts so progress only moves forward.
-    let (mut base, mut part_total, mut part_done) = (0i64, 0i64, 0i64);
-    let mut last = Instant::now();
-    loop {
-        let line = tokio::select! {
-            l = lines.next_line() => l?,
-            _ = token.cancelled() => { let _ = child.kill().await; bail!("cancelled") }
-        };
-        let Some(line) = line else { break };
-        if let Some(t) = line.strip_prefix("BTNAME ") {
-            title = t.to_string();
-            app.db.fetch_update(id, &title, None, 0);
-        } else if let Some(f) = line.strip_prefix("BTFILE ") {
-            file = Some(f.to_string());
-        } else if let Some(p) = line.strip_prefix("BT ") {
-            let v: Vec<i64> = p.split_whitespace().map(|x| x.parse::<f64>().map(|f| f as i64).unwrap_or(0)).collect();
-            let (done, total) = (v.first().copied().unwrap_or(0), v.get(1).copied().filter(|t| *t > 0).or(v.get(2).copied()).unwrap_or(0));
-            if done < part_done {
-                base += part_total.max(part_done); // next stream started
-            }
-            part_done = done;
-            part_total = total;
-            if last.elapsed() > Duration::from_millis(500) {
-                last = Instant::now();
-                let size = if total > 0 { Some(base + total) } else { None };
-                app.db.fetch_update(id, &title, size, base + done);
+fn which(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
+        .unwrap_or(false)
+}
+
+fn unique(dir: &FsPath, name: &str) -> String {
+    if !dir.join(name).exists() {
+        return name.to_string();
+    }
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    (1..1000).map(|n| format!("{stem} ({n}).{ext}")).find(|n| !dir.join(n).exists()).unwrap_or_else(|| name.to_string())
+}
+
+pub async fn status(_: Authed, State(app): State<Arc<App>>, Path(id): Path<i64>) -> Response {
+    match app.videos.get(id) {
+        Some(j) => Json(j.get()).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// The live fragmented MP4 while it is being written: streams what exists, then waits for more.
+/// For a broadcast, ffmpeg repackages the source stream (no re-encoding) straight into the response.
+pub async fn live(_: Authed, State(app): State<Arc<App>>, Path(id): Path<i64>) -> Response {
+    let Some(job) = app.videos.get(id) else { return StatusCode::NOT_FOUND.into_response() };
+    let src = job.live_src.lock().unwrap().clone();
+    if let Some(src) = src {
+        let mut c = Command::new("ffmpeg");
+        c.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+        // Twitch: Streamlink (when installed) removes the ads Twitch stitches into the stream,
+        // which would otherwise change the picture format mid-stream.
+        let mut feeder = None;
+        if src.twitch && which("streamlink") {
+            let q = match src.height {
+                h if h >= 1080 => "1080p60,1080p,720p60,720p,best",
+                h if h >= 720 => "720p60,720p,480p,best",
+                _ => "480p,360p,worst",
+            };
+            let sl = Command::new("streamlink")
+                .args(["--twitch-disable-ads", "--twitch-low-latency", "--stdout", "--loglevel", "error"])
+                .arg(&src.page)
+                .arg(q)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn();
+            if let Ok(mut sl) = sl {
+                if let Some(out) = sl.stdout.take().and_then(|o| o.into_owned_fd().ok()).map(Stdio::from) {
+                    c.args(["-i", "pipe:0"]).stdin(out);
+                    feeder = Some(sl);
+                }
             }
         }
+        if feeder.is_none() {
+            let hdr: String = src.headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+            c.args(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]);
+            if !hdr.is_empty() {
+                c.arg("-headers").arg(hdr);
+            }
+            c.arg("-i").arg(&src.url).stdin(Stdio::null());
+        }
+        c.args(["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "-f", "mp4", "pipe:1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let Ok(mut child) = c.spawn() else { return StatusCode::INTERNAL_SERVER_ERROR.into_response() };
+        let out = child.stdout.take().unwrap();
+        info!("video {id}: live viewer connected");
+        // The child lives inside the stream; when the player disconnects, ffmpeg is killed.
+        let stream = futures_util::stream::unfold((tokio_util::io::ReaderStream::with_capacity(out, 64 * 1024), child, feeder), |(mut rs, child, feeder)| async move {
+            use futures_util::StreamExt;
+            rs.next().await.map(|chunk| (chunk, (rs, child, feeder)))
+        });
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from_stream(stream))
+            .unwrap();
     }
-    let status = child.wait().await?;
-    let err = err_task.await.unwrap_or_default();
-    if !status.success() {
-        let msg = err.trim_start_matches("ERROR: ").trim();
-        let msg = if msg.contains("Unsupported URL") {
-            "No video was found on this page.".to_string()
-        } else if msg.contains("larger than max-filesize") {
-            "The video is larger than the remaining download quota.".to_string()
-        } else if msg.is_empty() {
-            "The video could not be fetched.".to_string()
-        } else {
-            msg.chars().take(200).collect()
-        };
-        bail!(msg);
+    let mut waited = 0;
+    while !job.live_path.exists() {
+        if job.live_done.load(std::sync::atomic::Ordering::SeqCst) || waited > 300 {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waited += 1;
     }
-    let path = file.context("yt-dlp did not report a file")?;
-    let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
-    app.db.fetch_update(id, &name, Some(size), size);
-    info!("video {id}: saved {name} ({size} bytes)");
-    Ok(())
+    let Ok(file) = tokio::fs::File::open(&job.live_path).await else { return StatusCode::NOT_FOUND.into_response() };
+    let stream = futures_util::stream::unfold((file, job, 0u64, Instant::now()), |(mut f, job, mut pos, mut idle)| async move {
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            match f.read(&mut buf).await {
+                Ok(0) => {
+                    let finished = job.live_done.load(std::sync::atomic::Ordering::SeqCst)
+                        || (job.get().status == "done" && idle.elapsed() > Duration::from_secs(8));
+                    if finished || idle.elapsed() > Duration::from_secs(60) {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let _ = f.seek(std::io::SeekFrom::Start(pos)).await;
+                }
+                Ok(n) => {
+                    pos += n as u64;
+                    idle = Instant::now();
+                    buf.truncate(n);
+                    return Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(buf)), (f, job, pos, idle)));
+                }
+                Err(e) => return Some((Err(e), (f, job, pos, idle))),
+            }
+        }
+    });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(stream))
+        .unwrap()
+}
+
+/// Videos in the downloads folder with their saved details, newest first.
+pub async fn library(_: Authed, State(app): State<Arc<App>>) -> Response {
+    let dir = app.cfg.downloads();
+    let mut items = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !is_media(&name) {
+                continue;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            if !m.is_file() {
+                continue;
+            }
+            let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
+            let meta = read_meta(&app, &name);
+            items.push(serde_json::json!({"name": name, "size": m.len(), "mtime": mtime, "meta": meta}));
+        }
+    }
+    items.sort_by(|a, b| {
+        let t = |x: &Value| x["meta"]["fetched_at"].as_i64().unwrap_or(x["mtime"].as_i64().unwrap_or(0));
+        t(b).cmp(&t(a))
+    });
+    Json(items).into_response()
+}
+
+pub fn is_media(name: &str) -> bool {
+    let l = name.to_lowercase();
+    [".mp4", ".webm", ".mkv", ".mov", ".m4v", ".mp3", ".m4a", ".ogg", ".opus", ".wav", ".flac"].iter().any(|e| l.ends_with(e))
+}
+
+pub async fn thumb(_: Authed, State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    let Some(m) = read_meta(&app, &name) else { return StatusCode::NOT_FOUND.into_response() };
+    let Some(t) = m.thumb else { return StatusCode::NOT_FOUND.into_response() };
+    if t.contains('/') || t.starts_with('.') {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match tokio::fs::read(meta_dir(&app).join(&t)).await {
+        Ok(b) => {
+            let mime = mime_guess::from_path(&t).first_or_octet_stream();
+            ([(header::CONTENT_TYPE, mime.to_string()), (header::CACHE_CONTROL, "private, max-age=86400".into())], b).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }

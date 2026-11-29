@@ -10,6 +10,7 @@ let retry = 0, stopped = false, remoteQueue = Promise.resolve();
 const pressed = new Map(); // KeyboardEvent.code -> keysym
 let pendingClip = null;
 let watching = false; // the HD player is open
+let lastRemoteCopy = "";
 let cap = 10000, target = 10000, sentKbps = 0; // adaptive bitrate (kbps)
 const fitOff = () => { try { return localStorage.getItem("bt-fit") === "off"; } catch { return false; } };
 
@@ -149,7 +150,7 @@ function onMessage(m) {
       break;
     case "cursor": setCursor(m); break;
     case "net": showNet(m); break;
-    case "clip": gotClip(m.text); break;
+    case "clip": gotClip(m.text); lastRemoteCopy = m.text; break;
     case "restart": show("Restarting…"); break;
     case "kicked":
       stopped = true;
@@ -350,16 +351,16 @@ setInterval(async () => {
   if (!pc) return;
   const stats = await pc.getStats().catch(() => null);
   if (!stats) return;
-  let rtt = null, v = null;
+  let rtt = null, v = null, pair = null;
   stats.forEach((s) => {
-    if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded" && s.currentRoundTripTime != null) rtt = s.currentRoundTripTime * 1000;
+    if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded") { pair = s; if (s.currentRoundTripTime != null) rtt = s.currentRoundTripTime * 1000; }
     if (s.type === "inbound-rtp" && s.kind === "video") v = s;
   });
   const dot = $("stat").querySelector(".dot");
-  if (rtt == null) { $("rtt").textContent = "–"; dot.className = "dot"; $("yping").textContent = "–"; }
-  else { $("rtt").textContent = `${Math.round(rtt)} ms`; dot.className = "dot " + (rtt < 80 ? "ok" : rtt < 180 ? "warn" : "bad"); $("yping").textContent = `${Math.round(rtt)} ms`; }
+  if (rtt == null) { $("rtt").textContent = "–"; dot.className = "dot"; }
+  else { $("rtt").textContent = `${Math.round(rtt)} ms`; dot.className = "dot " + (rtt < 80 ? "ok" : rtt < 180 ? "warn" : "bad"); }
   if (!v) return;
-  const now = { t: v.timestamp, bytes: v.bytesReceived || 0, lost: v.packetsLost || 0, recv: v.packetsReceived || 0,
+  const now = { pin: pair ? pair.bytesReceived || 0 : 0, pout: pair ? pair.bytesSent || 0 : 0, t: v.timestamp, bytes: v.bytesReceived || 0, lost: v.packetsLost || 0, recv: v.packetsReceived || 0,
     jbd: v.jitterBufferDelay || 0, jbn: v.jitterBufferEmittedCount || 0, frames: v.framesDecoded || 0, freezes: v.freezeCount || 0 };
   if (prev && now.t > prev.t) {
     const dt = (now.t - prev.t) / 1000;
@@ -371,7 +372,9 @@ setInterval(async () => {
     const froze = now.freezes > prev.freezes;
     $("sfps").textContent = Math.round(fps);
     $("smbps").textContent = rate(mbps * 1e6);
-    $("yrx").textContent = rate(mbps * 1e6);
+    // Everything this device exchanges with the server for the stream (video, sound, input).
+    $("yrx").textContent = rate(((now.pin - prev.pin) * 8) / dt);
+    $("ytx").textContent = rate(((now.pout - prev.pout) * 8) / dt);
     // Back off quickly when the connection struggles, climb back slowly when it is calm.
     if (loss > 0.02 || jb > 120 || froze) { target = Math.max(800, target * 0.7); calm = 0; }
     else if (loss < 0.005 && jb < 60) { if (++calm >= 3) target = Math.min(cap, target * 1.12 + 250); }
@@ -480,7 +483,7 @@ async function refreshPanel() {
     const row = el("div", { class: "row" }, x.partial ? `Downloading… ${fmt(x.size)}` : fmt(x.size));
     if (!x.partial) {
       row.append(el("a", { href, download: x.name }, "Save to this device"));
-      if (MEDIA.test(x.name)) row.append(el("button", { onclick: () => { openPlayer(); playFile(x.name); } }, "Play"));
+      if (MEDIA.test(x.name)) row.append(el("button", { onclick: () => { $("panel").hidden = true; openWatch(); playFile(x.name); } }, "Play"));
       row.append(el("button", { onclick: async () => { await fetch(`/api/files/${encodeURIComponent(x.name)}`, { method: "DELETE" }); refreshPanel(); } }, "Delete"));
     }
     files.append(el("li", {}, el("span", { class: "name" }, x.name), row));
@@ -507,38 +510,62 @@ sink.focus();
 connect();
 
 // ---------- Watch in HD ----------
-// The server fetches the original video (yt-dlp) at its own speed; it then plays here, buffered, in full quality.
-let hdJob = null, hdTimer = 0, wasMuted = true;
+// The server fetches the original video (yt-dlp) at its own speed. Playback starts from a live
+// stream while it downloads, then switches to the saved file, which can be seeked anywhere.
 const pvideo = $("pvideo");
+const enc = encodeURIComponent;
+let hdQuality = +(localStorage.getItem("bt-hd-q") || 1080);
+let job = null, jobTimer = 0, current = null, wasMuted = true, library = [];
+
+function markQuality() { document.querySelectorAll(".hdq [data-h]").forEach((b) => b.classList.toggle("on", +b.dataset.h === hdQuality)); }
+markQuality();
+document.querySelectorAll(".hdq [data-h]").forEach((b) => {
+  b.onclick = (e) => { e.stopPropagation(); hdQuality = +b.dataset.h; localStorage.setItem("bt-hd-q", hdQuality); markQuality(); };
+});
 $("hd").onclick = () => {
   const m = $("hdmenu");
   m.style.left = $("hd").offsetLeft + "px";
+  const link = /^https?:\/\//i.test(lastRemoteCopy.trim()) ? lastRemoteCopy.trim() : "";
+  $("hdcliptext").textContent = link || 'Right-click a post, then "Copy link"';
   m.hidden = !m.hidden;
 };
-document.querySelectorAll("#hdmenu [data-h]").forEach((b) => {
-  b.onclick = () => { $("hdmenu").hidden = true; watchHD(+b.dataset.h); };
-});
-function pmsg(text, sub = "", pct = null) {
+$("hdtab").onclick = () => { $("hdmenu").hidden = true; startJob("tab"); };
+$("hdclip").onclick = () => { $("hdmenu").hidden = true; startJob("clipboard"); };
+$("hdlib").onclick = () => { $("hdmenu").hidden = true; openWatch(); if (library[0]) playFile(library[0].name); else showWait("Videos you watch in HD appear here.", "Open a video in the browser, then choose Watch in HD.", null, false); };
+
+const fmtTime = (t) => { if (!isFinite(t)) return ""; t = Math.round(t); const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60; return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0"); };
+const fmtCount = (n) => n >= 1e9 ? (n / 1e9).toFixed(1) + "B" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "K" : String(n);
+function fmtDate(d) { if (!d || d.length !== 8) return ""; const dt = new Date(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6, 8)); return dt.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" }); }
+function ago(ts) { const s = Date.now() / 1000 - ts; if (s < 3600) return Math.max(1, Math.round(s / 60)) + " min ago"; if (s < 86400) return Math.round(s / 3600) + " h ago"; return Math.round(s / 86400) + " d ago"; }
+
+const SITES = { youtube: "YouTube", youtubetab: "YouTube", tiktok: "TikTok", twitchvod: "Twitch", twitchclips: "Twitch", twitchstream: "Twitch", dailymotion: "Dailymotion", vimeo: "Vimeo", twitter: "X", instagram: "Instagram", facebook: "Facebook", reddit: "Reddit" };
+const siteName = (k) => (k ? SITES[k.toLowerCase()] || k : "");
+
+function showWait(text, sub = "", pct = null, spinning = true) {
   $("pwait").hidden = false;
   $("pmsg").textContent = text;
   $("psub").textContent = sub;
+  $("pspin").hidden = !spinning;
   $("pbar").parentElement.style.visibility = pct == null ? "hidden" : "visible";
   $("pbar").style.width = (pct || 0) + "%";
 }
-function openPlayer() {
-  watching = true;
-  releaseAll();
-  wasMuted = video.muted;
-  video.muted = true;
-  setBitrate(400); // keep the live stream light while the video plays
+
+function openWatch() {
+  if (!watching) {
+    watching = true;
+    releaseAll();
+    wasMuted = video.muted;
+    video.muted = true;
+    setBitrate(400); // keep the live stream light while a video plays
+  }
   $("player").hidden = false;
-  $("psave").hidden = true;
-  $("ptitle").textContent = "Watch in HD";
   $("bar").classList.remove("show");
+  loadLibrary();
 }
-function closePlayer() {
-  clearTimeout(hdTimer);
-  hdJob = null;
+function closeWatch() {
+  savePos();
+  clearTimeout(jobTimer);
+  job = null;
   pvideo.pause();
   pvideo.removeAttribute("src");
   pvideo.load();
@@ -548,44 +575,213 @@ function closePlayer() {
   setBitrate(target);
   sink.focus({ preventScroll: true });
 }
-$("pclose").onclick = closePlayer;
-document.addEventListener("keydown", (e) => { if (watching && e.key === "Escape" && !document.fullscreenElement) closePlayer(); });
-async function watchHD(height) {
-  openPlayer();
-  pmsg("Reading the address of the open tab…");
+$("pclose").onclick = closeWatch;
+
+function showMeta(meta, name) {
+  meta = meta || {};
+  const title = meta.title || (name || "").replace(/\.[a-z0-9]+$/i, "") || "Video";
+  $("wtitle").textContent = title;
+  document.title = title + " · browser-t";
+  const up = meta.uploader || "";
+  $("wavatar").textContent = up ? up.trim()[0].toUpperCase() : "";
+  $("wchan").textContent = up;
+  if (meta.channel_url) $("wchan").href = meta.channel_url; else $("wchan").removeAttribute("href");
+  const q = meta.height ? `${meta.height}p${meta.fps && meta.fps > 30 ? Math.round(meta.fps) : ""}` : "";
+  $("wsite").textContent = [siteName(meta.site), q].filter(Boolean).join(" · ");
+  const stats = [meta.view_count != null ? fmtCount(meta.view_count) + " views" : "", fmtDate(meta.upload_date), meta.like_count ? fmtCount(meta.like_count) + " likes" : ""].filter(Boolean).join(" · ");
+  $("wstats").textContent = stats;
+  $("wdesc").textContent = meta.description || "";
+  $("wdescbox").hidden = !stats && !meta.description;
+  $("wdescbox").classList.remove("open");
+  $("wmore").hidden = !meta.description || meta.description.length < 160;
+  $("wmore").textContent = "Show more";
+  $("wopen").hidden = !meta.webpage_url;
+  if (meta.webpage_url) $("wopen").href = meta.webpage_url;
+}
+$("wmore").onclick = () => { const b = $("wdescbox"); b.classList.toggle("open"); $("wmore").textContent = b.classList.contains("open") ? "Show less" : "Show more"; };
+
+function resetStage() {
+  pvideo.pause();
+  pvideo.removeAttribute("src");
+  pvideo.load();
+  $("wposter").hidden = true;
+  $("psave").hidden = true;
+  $("wdel").hidden = true;
+  $("wserver").textContent = "";
+}
+
+async function startJob(source) {
+  openWatch();
+  savePos();
+  resetStage();
+  current = null;
+  showMeta({ title: source === "tab" ? "Reading the address of the open tab…" : "Reading the copied link…" });
+  showWait("Getting the video…");
   let j = {};
   try {
-    const r = await fetch("/api/video", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ height }) });
+    const r = await fetch("/api/video", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ source, height: hdQuality }) });
     j = await r.json().catch(() => ({}));
-    if (!r.ok) return pmsg(j.error || "The video could not be fetched.", "Close this window and try again.");
-  } catch { return pmsg("The server could not be reached."); }
-  hdJob = j.id;
-  pmsg("Getting the video…", j.url, 0);
-  pollHD();
+    if (!r.ok) { showMeta({ title: "This video could not be opened" }); return showWait(j.error || "The video could not be fetched.", "", null, false); }
+  } catch { return showWait("The server could not be reached.", "", null, false); }
+  job = { id: j.id, live: false, url: j.url };
+  showWait("Getting the video…", j.url);
+  pollJob();
 }
-async function pollHD() {
-  if (hdJob == null) return;
-  const list = await fetch("/api/fetches").then((r) => r.json()).catch(() => null);
-  const x = list && list.find((f) => f.id === hdJob);
-  if (!x) { hdTimer = setTimeout(pollHD, 800); return; }
-  if (x.status === "running") {
-    const pct = x.size ? Math.min(99, (x.done / x.size) * 100) : 0;
-    pmsg(x.name || "Getting the video…", x.size ? `The server is fetching it: ${fmt(x.done)} of ${fmt(x.size)}` : "The server is preparing the video…", pct);
-    hdTimer = setTimeout(pollHD, 600);
-  } else if (x.status === "done") {
-    playFile(x.name);
-  } else {
-    pmsg(x.error || "The video could not be fetched.", "Close this window and try again, or try a lower quality.");
+
+async function pollJob() {
+  if (!job) return;
+  const id = job.id;
+  const r = await fetch(`/api/video/${id}`).catch(() => null);
+  if (!job || job.id !== id) return;
+  if (!r || !r.ok) { jobTimer = setTimeout(pollJob, 1000); return; }
+  const st = await r.json();
+  if (st.meta) showMeta(st.meta);
+  const pct = st.size ? Math.min(100, (st.done / st.size) * 100) : 0;
+  if (st.status === "failed") { job = null; $("wserver").textContent = ""; return showWait(st.error || "The video could not be fetched.", "", null, false); }
+  if (st.status === "live") {
+    $("wserver").textContent = "● LIVE · played through the server, not saved";
+    if (!job.live) {
+      job.live = true;
+      pvideo.src = `/api/video/${id}/live`;
+      pvideo.play().catch(() => {});
+      showWait("Joining the live stream…", "", null, true);
+    }
+    return; // nothing more to poll for a broadcast
   }
+  if (st.status === "done") {
+    $("wserver").textContent = "Saved on the server";
+    const name = st.file;
+    job = null;
+    loadLibrary();
+    return playFile(name, st.meta, true);
+  }
+  $("wserver").textContent = st.size ? `Server copy ${Math.round(pct)}% · ${fmt(st.done)} of ${fmt(st.size)}` : "Server copy starting…";
+  if (st.live && !job.live) {
+    job.live = true;
+    pvideo.src = `/api/video/${id}/live`;
+    pvideo.play().catch(() => {});
+    showWait("Starting…", "", null, true);
+  } else if (!st.live && pvideo.paused) {
+    showWait(st.status === "info" ? "Getting the video…" : "The server is fetching the video…", st.size ? `${fmt(st.done)} of ${fmt(st.size)}` : "", st.size ? pct : null);
+  }
+  jobTimer = setTimeout(pollJob, 700);
 }
-function playFile(name) {
-  const src = `/files/${encodeURIComponent(name)}`;
-  $("ptitle").textContent = name.replace(/\.[a-z0-9]+$/i, "");
+pvideo.addEventListener("playing", () => { $("pwait").hidden = true; });
+pvideo.addEventListener("waiting", () => { if (job && job.live) showWait("Buffering…", "", null, true); });
+pvideo.addEventListener("canplay", () => { if (!pvideo.paused || job) $("pwait").hidden = true; });
+
+// Play a saved file. When `fromLive` is set, keep the position reached in the live stream.
+function playFile(name, meta, fromLive = false) {
+  const t = fromLive ? pvideo.currentTime : savedPos(name);
+  const wasPlaying = fromLive ? !pvideo.paused : true;
+  savePos();
+  current = name;
+  const item = library.find((x) => x.name === name);
+  meta = meta || (item && item.meta);
+  showMeta(meta, name);
+  const src = `/files/${enc(name)}`;
   $("psave").href = src;
   $("psave").setAttribute("download", name);
   $("psave").hidden = false;
-  $("pwait").hidden = true;
+  $("wdel").hidden = false;
+  if (!fromLive) { $("wserver").textContent = "Saved on the server"; showWait("Loading…", "", null, true); }
+  if (meta && meta.thumb) { $("wposter").src = `/api/thumb/${enc(name)}`; $("wposter").hidden = false; }
   pvideo.src = src + "?inline=1";
-  pvideo.play().catch(() => {});
-  pvideo.focus();
+  pvideo.addEventListener("loadedmetadata", () => {
+    if (t > 5 && t < pvideo.duration - 5) pvideo.currentTime = t;
+    if (wasPlaying) pvideo.play().catch(() => {});
+    $("pwait").hidden = true;
+  }, { once: true });
+  markCurrent();
+  pvideo.focus({ preventScroll: true });
 }
+
+// Resume where you stopped; remember volume and speed.
+const savedPos = (name) => +(localStorage.getItem("bt-pos:" + name) || 0);
+function savePos() {
+  if (!current || !isFinite(pvideo.duration)) return;
+  const t = pvideo.currentTime;
+  if (t > 5 && t < pvideo.duration - 10) localStorage.setItem("bt-pos:" + current, String(Math.floor(t)));
+  else localStorage.removeItem("bt-pos:" + current);
+}
+let posTimer = 0;
+pvideo.addEventListener("timeupdate", () => { if (Date.now() - posTimer > 5000) { posTimer = Date.now(); savePos(); } });
+pvideo.addEventListener("ended", () => { if (current) localStorage.removeItem("bt-pos:" + current); });
+pvideo.volume = +(localStorage.getItem("bt-vol") || 1);
+pvideo.muted = localStorage.getItem("bt-muted") === "1";
+pvideo.addEventListener("volumechange", () => { localStorage.setItem("bt-vol", pvideo.volume); localStorage.setItem("bt-muted", pvideo.muted ? "1" : "0"); });
+pvideo.addEventListener("ratechange", () => localStorage.setItem("bt-rate", pvideo.playbackRate));
+pvideo.addEventListener("loadedmetadata", () => { pvideo.playbackRate = +(localStorage.getItem("bt-rate") || 1); });
+
+$("wdel").onclick = async () => {
+  if (!current) return;
+  const name = current;
+  if (!confirm("Delete this video from the server?")) return;
+  await fetch(`/api/files/${enc(name)}`, { method: "DELETE" });
+  localStorage.removeItem("bt-pos:" + name);
+  resetStage();
+  current = null;
+  await loadLibrary();
+  if (library[0]) playFile(library[0].name); else { showMeta({ title: "" }); showWait("No videos left.", "", null, false); }
+};
+
+// Library ("Your videos")
+async function loadLibrary() {
+  const r = await fetch("/api/library").catch(() => null);
+  library = r && r.ok ? await r.json() : [];
+  const ul = $("wlist");
+  ul.replaceChildren();
+  if (!library.length) { ul.append(el("li", { class: "wempty" }, "Videos you watch in HD are listed here.")); return; }
+  for (const x of library) {
+    const m = x.meta || {};
+    const th = el("div", { class: "wthumb" });
+    if (m.thumb) { const img = el("img", { alt: "", loading: "lazy", src: `/api/thumb/${enc(x.name)}` }); img.onerror = () => img.remove(); th.append(img); }
+    else th.append(el("span", { class: "wnone" }, "No preview"));
+    if (m.duration) th.append(el("span", { class: "wdur" }, fmtTime(m.duration)));
+    const info = el("div", {}, el("div", { class: "wlt" }, m.title || x.name), el("div", { class: "wls" }, [m.uploader, siteName(m.site), ago(m.fetched_at || x.mtime)].filter(Boolean).join(" · ")));
+    const del = el("button", { class: "wlx", title: "Delete from the server", "aria-label": "Delete" }, "×");
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      if (!confirm(`Delete "${m.title || x.name}" from the server?`)) return;
+      await fetch(`/api/files/${enc(x.name)}`, { method: "DELETE" });
+      if (current === x.name) { resetStage(); current = null; }
+      loadLibrary();
+    };
+    const li = el("li", { title: m.title || x.name }, th, info, del);
+    li.dataset.name = x.name;
+    li.onclick = () => { clearTimeout(jobTimer); job = null; playFile(x.name); };
+    ul.append(li);
+  }
+  markCurrent();
+}
+function markCurrent() { document.querySelectorAll("#wlist li").forEach((li) => li.classList.toggle("on", li.dataset.name === current)); }
+
+// YouTube keyboard shortcuts
+let osdTimer = 0;
+function osd(text) { const o = $("wosd"); o.textContent = text; o.hidden = false; clearTimeout(osdTimer); osdTimer = setTimeout(() => { o.hidden = true; }, 700); }
+function seekBy(d) { if (!isFinite(pvideo.duration) && !pvideo.seekable.length) return; pvideo.currentTime = Math.max(0, pvideo.currentTime + d); osd((d > 0 ? "+" : "") + d + " s"); }
+document.addEventListener("keydown", (e) => {
+  if (!watching || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target && /^(INPUT|SELECT)$/.test(e.target.tagName)) return;
+  const k = e.key;
+  let handled = true;
+  if (k === "Escape") { if (!document.fullscreenElement) closeWatch(); else handled = false; }
+  else if (k === " " || k === "k" || k === "K") { if (pvideo.paused) { pvideo.play(); osd("Play"); } else { pvideo.pause(); osd("Pause"); } }
+  else if (k === "j" || k === "J") seekBy(-10);
+  else if (k === "l" || k === "L") seekBy(10);
+  else if (k === "ArrowLeft") seekBy(-5);
+  else if (k === "ArrowRight") seekBy(5);
+  else if (k === "ArrowUp") { pvideo.volume = Math.min(1, pvideo.volume + 0.05); pvideo.muted = false; osd(Math.round(pvideo.volume * 100) + "%"); }
+  else if (k === "ArrowDown") { pvideo.volume = Math.max(0, pvideo.volume - 0.05); osd(Math.round(pvideo.volume * 100) + "%"); }
+  else if (k === "m" || k === "M") { pvideo.muted = !pvideo.muted; osd(pvideo.muted ? "Muted" : "Sound on"); }
+  else if (k === "f" || k === "F") { if (document.fullscreenElement) document.exitFullscreen(); else pvideo.requestFullscreen().catch(() => {}); }
+  else if (/^[0-9]$/.test(k) && isFinite(pvideo.duration)) { pvideo.currentTime = pvideo.duration * (+k / 10); osd(k + "0%"); }
+  else if (k === ">" || k === "<") {
+    const rates = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+    let i = rates.indexOf(pvideo.playbackRate); if (i < 0) i = 3;
+    i = Math.max(0, Math.min(rates.length - 1, i + (k === ">" ? 1 : -1)));
+    pvideo.playbackRate = rates[i]; osd(rates[i] + "×");
+  } else handled = false;
+  if (handled) e.preventDefault();
+}, true);
+pvideo.addEventListener("dblclick", () => { if (document.fullscreenElement) document.exitFullscreen(); else pvideo.requestFullscreen().catch(() => {}); });
