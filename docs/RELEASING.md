@@ -1,27 +1,18 @@
 # Releasing
 
-Releases are built by GitHub Actions from a version tag.
+Releases are automatic.
 
-1. Set the new version in `Cargo.toml`.
-2. In `CHANGELOG.md`, move the **Unreleased** entries under a new heading: `## [X.Y.Z] - YYYY-MM-DD`.
-3. Merge these changes to `main`.
-4. Tag and push:
+1. Merge a pull request into `main`.
+2. When CI passes, [Auto release](../.github/workflows/auto-release.yml) publishes a new version:
+   - **minor** (0.4.0 → 0.5.0) if `CHANGELOG.md` has `### Added`, `### Changed` or `### Removed` under **Unreleased**;
+   - **patch** (0.4.0 → 0.4.1) otherwise.
+3. It sets the version in `Cargo.toml`, moves the Unreleased entries under the new version, and commits that as `Release vX.Y.Z [skip ci]`. Then it tags the commit, builds the binary on Ubuntu 24.04 and publishes the GitHub release with its SHA-256.
 
-   ```sh
-   git tag vX.Y.Z && git push origin vX.Y.Z
-   ```
+Changes that only touch documentation (`*.md`, `docs/`, `.github/`) don't trigger a release.
 
-The [release workflow](../.github/workflows/release.yml) then builds the binary on Ubuntu 24.04 and publishes a GitHub release with these files:
-
-- `browser-t-X.Y.Z-linux-x86_64.tar.gz` (binary, deploy files, installer)
-- `browser-t-X.Y.Z-linux-x86_64.tar.gz.sha256`
-
-The release notes are taken from that version's section of `CHANGELOG.md`.
+To release by hand, set the version in `Cargo.toml` and push a `vX.Y.Z` tag. [release.yml](../.github/workflows/release.yml) builds and publishes it.
 
 ## How servers update
 
-- The app checks the latest release on GitHub once an hour and shows it in **Settings**.
-- **Update** asks the root service `browser-t-update` to do the work. It downloads the release, checks the SHA-256, installs the binary and the deploy files, and restarts the app.
-- The result is written to `/var/lib/browser-t/update.json`, which the app shows.
-
-Use semantic versions: patch for fixes, minor for features, major for breaking changes.
+- The app checks GitHub for the latest release once an hour and shows it in **Settings**.
+- **Update** runs the root service `browser-t-update`. It downloads the release, checks the SHA-256, installs it and restarts the app.

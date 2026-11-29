@@ -1,0 +1,78 @@
+name: Auto release
+# When CI passes on main, publish a new version automatically:
+# minor bump if CHANGELOG "Unreleased" has Added/Changed entries, otherwise patch.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+permissions:
+  contents: write
+concurrency: auto-release
+jobs:
+  release:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Anything new since the last release?
+        id: next
+        run: |
+          last=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo v0.0.0)
+          if [ -z "$(git log "$last"..HEAD --format=%H -- . ':!*.md' ':!docs' ':!.github')" ]; then
+            echo "Nothing to release since $last"; echo "skip=1" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          IFS=. read -r a b c <<< "${last#v}"
+          unreleased=$(awk '/^## \[Unreleased\]/{f=1;next} /^## \[/{f=0} f' CHANGELOG.md)
+          if echo "$unreleased" | grep -qE '^### (Added|Changed|Removed)'; then b=$((b+1)); c=0; else c=$((c+1)); fi
+          v="$a.$b.$c"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "Releasing v$v (previous $last)"
+          if [ -z "$(echo "$unreleased" | tr -d '[:space:]')" ]; then
+            git log "$last"..HEAD --format='- %s' --no-merges | grep -v 'Release v' > notes.md
+            printf '### Changed\n%s\n' "$(cat notes.md)" > notes.md
+          else
+            echo "$unreleased" > notes.md
+          fi
+      - name: Bump version and changelog
+        if: steps.next.outputs.skip != '1'
+        run: |
+          v=${{ steps.next.outputs.version }}
+          sed -i "0,/^version = \".*\"/s//version = \"$v\"/" Cargo.toml
+          d=$(date -u +%Y-%m-%d)
+          awk -v v="$v" -v d="$d" -v notes="$(cat notes.md)" '
+            /^## \[Unreleased\]/ { print; print ""; print "## [" v "] - " d; print notes; skip=1; next }
+            skip && /^## \[/ { skip=0 }
+            !skip { print }' CHANGELOG.md > CHANGELOG.new && mv CHANGELOG.new CHANGELOG.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Release v$v [skip ci]"
+          git tag -a "v$v" -m "browser-t $v"
+          git push origin HEAD:main "v$v"
+      - name: System packages
+        if: steps.next.outputs.skip != '1'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends -qq pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.next.outputs.skip != '1'
+      - name: Build and package
+        if: steps.next.outputs.skip != '1'
+        run: |
+          v=${{ steps.next.outputs.version }}
+          cargo build --release
+          d=browser-t-$v-linux-x86_64
+          mkdir -p $d && cp target/release/browser-t $d/ && cp -r deploy install.sh LICENSE README.md CHANGELOG.md $d/
+          tar czf $d.tar.gz $d && sha256sum $d.tar.gz > $d.tar.gz.sha256
+      - uses: softprops/action-gh-release@v2
+        if: steps.next.outputs.skip != '1'
+        with:
+          tag_name: v${{ steps.next.outputs.version }}
+          name: v${{ steps.next.outputs.version }}
+          body_path: notes.md
+          files: |
+            browser-t-*.tar.gz
+            browser-t-*.tar.gz.sha256
