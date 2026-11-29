@@ -1,0 +1,37 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends -qq pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check the tag matches Cargo.toml
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version $v"; exit 1; }
+      - run: cargo build --release
+      - name: Package
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          d=browser-t-$v-linux-x86_64
+          mkdir -p $d
+          cp target/release/browser-t $d/
+          cp -r deploy install.sh LICENSE README.md CHANGELOG.md $d/
+          tar czf $d.tar.gz $d
+          sha256sum $d.tar.gz > $d.tar.gz.sha256
+          awk "/^## \[$v\]/{f=1;next} /^## \[/{f=0} f" CHANGELOG.md > notes.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: notes.md
+          files: |
+            browser-t-*.tar.gz
+            browser-t-*.tar.gz.sha256

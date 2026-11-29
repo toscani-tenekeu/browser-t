@@ -387,7 +387,9 @@ async fn write_meta(app: &App, name: &str, base: &str) {
         .map(|s| s.success())
         .unwrap_or(false);
     let title = base.replace(['.', '_'], " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let audio = crate::video::prepare_audio(app, name).await;
     let meta = Meta {
+        audio,
         title,
         site: Some("Torrent".into()),
         duration,

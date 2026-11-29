@@ -28,6 +28,7 @@ f.addEventListener("submit", async (e) => {
   err.textContent = "";
   go.disabled = true;
   go.classList.add("busy");
+  go.querySelector("span").textContent = "Signing in";
   try {
     const r = await fetch("/api/login", {
       method: "POST",
@@ -43,5 +44,13 @@ f.addEventListener("submit", async (e) => {
     err.textContent = "The server could not be reached.";
   }
   go.classList.remove("busy");
+  go.querySelector("span").textContent = "Sign in";
   sync();
 });
+
+// Version in the footer, linking to its release notes.
+fetch("/api/version").then((r) => r.json()).then((v) => {
+  const a = document.getElementById("ver");
+  a.textContent = "v" + v.version;
+  a.href = `${v.repo}/releases/tag/v${v.version}`;
+}).catch(() => {});

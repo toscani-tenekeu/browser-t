@@ -767,6 +767,7 @@ function openWatch() {
 }
 function closeWatch() {
   stopMse();
+  detachAudio();
   savePos();
   clearTimeout(jobTimer);
   job = null;
@@ -809,6 +810,7 @@ $("wmore").onclick = () => { const b = $("wdescbox"); b.classList.toggle("open")
 
 function resetStage() {
   stopMse();
+  detachAudio();
   pvideo.playbackRate = 1;
   pvideo.pause();
   pvideo.removeAttribute("src");
@@ -916,6 +918,77 @@ function ahead() {
 // Live streams go through Media Source Extensions: the page keeps downloading even while the
 // video waits, so we control the buffer, and can speed up slightly to stay close to live.
 let mse = null;
+// ----- Sound from a separate track (files whose own audio browsers can't play: AC-3, DTS…) -----
+const paudio = new Audio();
+paudio.preload = "auto";
+let extAudio = false;
+const snd = () => (extAudio ? paudio : pvideo);
+function syncSound() {
+  const t = snd();
+  $("wvol").value = t.muted ? 0 : t.volume;
+  $("wmute").classList.toggle("muted", t.muted || t.volume === 0);
+  localStorage.setItem("bt-vol", t.volume);
+  localStorage.setItem("bt-muted", t.muted ? "1" : "0");
+}
+function detachAudio() {
+  extAudio = false;
+  paudio.pause();
+  paudio.removeAttribute("src");
+  paudio.load();
+  $("wsound").hidden = true;
+  $("wfixaudio").hidden = true;
+}
+function attachTrack(file) {
+  extAudio = true;
+  paudio.src = `/api/audio/${enc(file)}`;
+  paudio.volume = +(localStorage.getItem("bt-vol") || 1);
+  paudio.muted = localStorage.getItem("bt-muted") === "1";
+  paudio.playbackRate = pvideo.playbackRate;
+  const go = () => { paudio.currentTime = pvideo.currentTime || 0; if (!pvideo.paused) paudio.play().catch(() => {}); };
+  if (paudio.readyState >= 1) go(); else paudio.addEventListener("loadedmetadata", go, { once: true });
+  $("wsound").hidden = false;
+  syncSound();
+}
+function setupSound(name, meta) {
+  detachAudio();
+  const tracks = (meta && meta.audio) || [];
+  if (tracks.length) {
+    const sel = $("wlang");
+    sel.replaceChildren(...tracks.map((t) => new Option(t.label, t.file)));
+    const pref = localStorage.getItem("bt-lang");
+    const pick = tracks.find((t) => t.lang === pref) || tracks[0];
+    sel.value = pick.file;
+    sel.hidden = tracks.length < 2;
+    sel.onchange = () => { const t = tracks.find((x) => x.file === sel.value); if (t) localStorage.setItem("bt-lang", t.lang); attachTrack(sel.value); };
+    attachTrack(pick.file);
+  } else if (/\.(mkv|avi|mov)$/i.test(name)) {
+    // The browser may not play this file's sound; offer to convert it.
+    $("wfixaudio").hidden = false;
+    $("wfixaudio").onclick = async () => {
+      const b = $("wfixaudio");
+      b.disabled = true; b.textContent = "Preparing sound… (1–2 min)";
+      const r = await fetch(`/api/library/${enc(name)}/audio`, { method: "POST" }).catch(() => null);
+      const got = r && r.ok ? await r.json() : null;
+      b.disabled = false; b.textContent = "Enable sound";
+      if (!got || !got.length) { b.hidden = true; note("This file's sound already plays in the browser."); return; }
+      await loadLibrary();
+      if (current === name) setupSound(name, { ...(meta || {}), audio: got });
+    };
+  }
+}
+$("wmute").onclick = () => { paudio.muted = !paudio.muted; if (!paudio.muted && paudio.volume === 0) paudio.volume = 0.5; syncSound(); };
+$("wvol").oninput = () => { paudio.volume = +$("wvol").value; paudio.muted = paudio.volume === 0; syncSound(); };
+// Keep the separate track in step with the picture.
+pvideo.addEventListener("play", () => { if (extAudio) { paudio.currentTime = pvideo.currentTime; paudio.play().catch(() => {}); } });
+pvideo.addEventListener("playing", () => { if (extAudio) { paudio.currentTime = pvideo.currentTime; paudio.play().catch(() => {}); } });
+pvideo.addEventListener("pause", () => { if (extAudio) paudio.pause(); });
+pvideo.addEventListener("waiting", () => { if (extAudio) paudio.pause(); });
+pvideo.addEventListener("seeked", () => { if (extAudio) paudio.currentTime = pvideo.currentTime; });
+pvideo.addEventListener("ratechange", () => { paudio.playbackRate = pvideo.playbackRate; });
+pvideo.addEventListener("timeupdate", () => {
+  if (extAudio && !pvideo.paused && Math.abs(paudio.currentTime - pvideo.currentTime) > 0.3) paudio.currentTime = pvideo.currentTime;
+});
+
 function stopMse() { if (mse) { mse.ctl.abort(); mse = null; } }
 async function playLive(url, codecs, kind, msg) {
   stopMse();
@@ -1031,6 +1104,7 @@ function playFile(name, meta, fromLive = false) {
   $("wdel").hidden = false;
   if (!fromLive) { $("wserver").textContent = "Saved on the server"; showWait("Loading…", "", null, true); }
   if (meta && meta.thumb) { $("wposter").src = `/api/thumb/${enc(name)}`; $("wposter").hidden = false; }
+  setupSound(name, meta);
   gate.need = 0; gate.want = wasPlaying; gate.holding = false;
   stopMse();
   pvideo.autoplay = wasPlaying;
@@ -1118,9 +1192,9 @@ document.addEventListener("keydown", (e) => {
   else if (k === "l" || k === "L") seekBy(10);
   else if (k === "ArrowLeft") seekBy(-5);
   else if (k === "ArrowRight") seekBy(5);
-  else if (k === "ArrowUp") { pvideo.volume = Math.min(1, pvideo.volume + 0.05); pvideo.muted = false; osd(Math.round(pvideo.volume * 100) + "%"); }
-  else if (k === "ArrowDown") { pvideo.volume = Math.max(0, pvideo.volume - 0.05); osd(Math.round(pvideo.volume * 100) + "%"); }
-  else if (k === "m" || k === "M") { pvideo.muted = !pvideo.muted; osd(pvideo.muted ? "Muted" : "Sound on"); }
+  else if (k === "ArrowUp") { const t = snd(); t.volume = Math.min(1, t.volume + 0.05); t.muted = false; osd(Math.round(t.volume * 100) + "%"); syncSound(); }
+  else if (k === "ArrowDown") { const t = snd(); t.volume = Math.max(0, t.volume - 0.05); osd(Math.round(t.volume * 100) + "%"); syncSound(); }
+  else if (k === "m" || k === "M") { const t = snd(); t.muted = !t.muted; osd(t.muted ? "Muted" : "Sound on"); syncSound(); }
   else if (k === "f" || k === "F") { if (document.fullscreenElement) document.exitFullscreen(); else pvideo.requestFullscreen().catch(() => {}); }
   else if (/^[0-9]$/.test(k) && isFinite(pvideo.duration)) { pvideo.currentTime = pvideo.duration * (+k / 10); osd(k + "0%"); }
   else if (k === ">" || k === "<") {
@@ -1247,6 +1321,38 @@ $("dclear").onclick = async () => {
   for (const x of done) await fetch(`/api/fetches/${x.id}`, { method: "DELETE" }).catch(() => {});
   refreshPanel();
 };
+
+// ---------- updates ----------
+let upPoll = 0;
+async function checkUpdate() {
+  const r = await fetch("/api/update").catch(() => null);
+  if (!r || !r.ok) { $("uphint").textContent = "Couldn't check for updates."; return; }
+  const u = await r.json();
+  $("upver").textContent = "v" + u.current;
+  const st = (u.state && u.state.state) || "";
+  const btn = $("upbtn");
+  btn.hidden = true;
+  if (["requested", "checking", "downloading", "installing"].includes(st)) {
+    $("uphint").textContent = st === "installing" ? "Installing… the app restarts in a moment." : "Updating…";
+    btn.hidden = false; btn.disabled = true; btn.textContent = "Updating…";
+    clearTimeout(upPoll); upPoll = setTimeout(checkUpdate, 2000);
+    return;
+  }
+  if (st === "failed") $("uphint").textContent = (u.state.message || "The last update failed.");
+  if (u.available) {
+    $("uphint").replaceChildren(document.createTextNode(`Version ${u.latest} is available. `), el("a", { href: u.notes, target: "_blank", rel: "noopener" }, "What's new"));
+    btn.hidden = false; btn.disabled = false; btn.textContent = "Update";
+  } else if (st !== "failed") {
+    $("uphint").textContent = u.latest ? "You're up to date." : "No release published yet.";
+  }
+}
+$("upbtn").onclick = async () => {
+  if (!confirm("Install the latest version now? The app restarts for a few seconds.")) return;
+  const r = await fetch("/api/update", { method: "POST" }).catch(() => null);
+  if (!r || !r.ok) { $("uphint").textContent = "The updater is not installed on this server."; return; }
+  checkUpdate();
+};
+$("more").addEventListener("click", () => { if (!$("menu").hidden) checkUpdate(); });
 
 // ---------- start ----------
 showBar(); hideBarSoon();

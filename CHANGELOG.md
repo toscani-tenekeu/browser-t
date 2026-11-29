@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org).
+
+## [Unreleased]
+
+## [0.2.0] - 2026-11-29
+
+### Added
+- Watch page: plays the original video in your own player, with search, a library, resume and YouTube shortcuts.
+- YouTube, Twitch (live, VODs, clips) and TikTok, plus live relay without saving.
+- Auto quality from a speed test, and a buffered player that stays close to live.
+- Downloads manager: files, video pages and torrents (video files only), with pause, resume and delete from disk.
+- Sound for files whose audio browsers can't play (AC-3, DTS), with a language choice.
+- Speed meter, monthly server bandwidth, minimal toolbar and settings.
+- Built-in updates from GitHub releases.
+
+### Changed
+- Sharper browsing: pixel-perfect screen size and constant-quality encoding.
+
+## [0.1.0] - 2026-11-29
+
+### Added
+- First release: remote Chrome over WebRTC, server-side downloads and one-password sign-in.
+
+[Unreleased]: https://github.com/toscani-tenekeu/browser-t/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/toscani-tenekeu/browser-t/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/toscani-tenekeu/browser-t/releases/tag/v0.1.0

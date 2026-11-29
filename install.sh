@@ -37,6 +37,9 @@ cargo build --release
 install -m 0755 target/release/browser-t /usr/local/bin/browser-t
 install -d /usr/local/lib/browser-t
 install -m 0755 deploy/firewall.sh /usr/local/lib/browser-t/firewall.sh
+install -m 0755 deploy/update.sh /usr/local/lib/browser-t/update.sh
+install -m 0644 deploy/browser-t-update.service /etc/systemd/system/browser-t-update.service
+install -m 0644 deploy/browser-t-update.path /etc/systemd/system/browser-t-update.path
 
 echo "==> Service user"
 id browser-t >/dev/null 2>&1 || useradd --system --home-dir /var/lib/browser-t --shell /usr/sbin/nologin browser-t
@@ -56,6 +59,7 @@ if [ ! -s /var/lib/browser-t/browser-t.db ] || ! runuser -u browser-t -- env BT_
   printf '%s\n' "$PW" | runuser -u browser-t -- env BT_DATA=/var/lib/browser-t /usr/local/bin/browser-t set-password
 fi
 
+systemctl enable --now browser-t-update.path
 systemctl enable --now browser-t
 systemctl restart browser-t
 echo
