@@ -12,7 +12,15 @@
 <video id="screen" autoplay playsinline muted></video>
 <textarea id="sink" aria-label="Keyboard input" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
 
-<div id="overlay" class="overlay"><div class="msg"><span id="ovtext">Connecting…</span><button id="ovbtn" hidden>Reconnect</button></div></div>
+<div id="overlay" class="overlay" role="status" aria-live="polite">
+  <div class="ovbox">
+    <div id="ovspin" class="ring" aria-hidden="true"></div>
+    <div id="ovicon" class="ovicon" hidden aria-hidden="true"><svg viewBox="0 0 24 24" width="26" height="26"><path d="M12 7.5v5.5M12 16.5h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="12" cy="12" r="9.2" fill="none" stroke="currentColor" stroke-width="1.6"/></svg></div>
+    <div id="ovtext" class="ovtext">Connecting</div>
+    <div id="ovsub" class="ovsub"></div>
+    <button id="ovbtn" class="ovbtn" hidden>Reconnect</button>
+  </div>
+</div>
 <button id="unmute" class="pill" hidden>Click anywhere for sound</button>
 
 <div id="meter" class="meter" title="Drag to move" aria-live="off">
@@ -39,28 +47,43 @@
   <button id="meterbtn" class="ibtn" aria-pressed="true" title="Speed meter" aria-label="Speed meter"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 11.5a5.5 5.5 0 1 1 11 0" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="m8 11.5 2.6-3.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg></button>
   <button id="fs" class="ibtn" title="Full screen" aria-label="Full screen"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
   <button id="more" class="ibtn" aria-haspopup="true" title="Settings" aria-label="Settings"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M2.5 4.5h6M11.5 4.5h2M2.5 11.5h2M7.5 11.5h6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="10" cy="4.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="6" cy="11.5" r="1.6" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button>
-  <div id="menu" class="menu settings" hidden>
-    <label title="Highest bandwidth the browser stream may use. It lowers itself when your connection struggles.">Quality
-      <select id="q">
-        <option value="3000">Data saver · 3 Mbps</option>
-        <option value="6000">Good · 6 Mbps</option>
-        <option value="10000">Sharp · 10 Mbps</option>
-        <option value="16000">Very sharp · 16 Mbps</option>
-        <option value="25000">Maximum · 25 Mbps</option>
+  <div id="menu" class="menu settings" hidden role="dialog" aria-label="Settings">
+    <div class="sthead">Settings</div>
+    <section class="stsec">
+      <div class="stlabel">Stream quality</div>
+      <div class="seg seg5" id="qseg" role="radiogroup" aria-label="Stream quality">
+        <button data-v="3000">Saver</button><button data-v="6000">Good</button><button data-v="10000">Sharp</button><button data-v="16000">Very sharp</button><button data-v="25000">Max</button>
+      </div>
+      <div class="sthint" id="qhint"></div>
+      <select id="q" hidden>
+        <option value="3000">Data saver · 3 Mbps</option><option value="6000">Good · 6 Mbps</option><option value="10000">Sharp · 10 Mbps</option><option value="16000">Very sharp · 16 Mbps</option><option value="25000">Maximum · 25 Mbps</option>
       </select>
-    </label>
-    <label>Frame rate <select id="fps"><option value="30">30 fps</option><option value="60">60 fps</option></select></label>
-    <label title="Match the remote screen to this window, pixel for pixel. Chrome restarts and reopens your tabs.">Screen
-      <select id="res">
-        <option value="fit">Match this window</option>
-        <option value="1280x720">1280 × 720</option>
-        <option value="1600x900">1600 × 900</option>
-        <option value="1920x1080">1920 × 1080</option>
-      </select>
-    </label>
-    <hr>
-    <button id="restart">Restart Chrome</button>
-    <button id="logout">Sign out</button>
+    </section>
+    <section class="stsec strow">
+      <div><div class="stlabel">Frame rate</div><div class="sthint">60 is smoother, 30 uses less data</div></div>
+      <div class="seg" id="fseg" role="radiogroup" aria-label="Frame rate"><button data-v="30">30</button><button data-v="60">60</button></div>
+      <select id="fps" hidden><option value="30">30 fps</option><option value="60">60 fps</option></select>
+    </section>
+    <section class="stsec">
+      <div class="stlabel">Screen size</div>
+      <div class="stselect">
+        <select id="res" aria-label="Screen size">
+          <option value="fit">Match this window (sharpest)</option>
+          <option value="1280x720">1280 × 720</option>
+          <option value="1600x900">1600 × 900</option>
+          <option value="1920x1080">1920 × 1080</option>
+        </select>
+      </div>
+      <div class="sthint">Changing it restarts Chrome; your tabs come back.</div>
+    </section>
+    <section class="stsec strow">
+      <div><div class="stlabel">Speed meter</div><div class="sthint">Live speeds in a small box you can drag</div></div>
+      <button id="meterswitch" class="switch" role="switch" aria-checked="true" aria-label="Speed meter"><i></i></button>
+    </section>
+    <section class="stsec stacts">
+      <button id="restart"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>Restart Chrome</button>
+      <button id="logout"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M6.5 13.5H3.5v-11h3M10 5l3 3-3 3M13 8H6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>Sign out</button>
+    </section>
   </div>
 </div>
 <button id="handle" class="handle" title="Show toolbar" aria-label="Show toolbar"></button>
@@ -90,6 +113,17 @@
     <input id="dfilter" type="search" placeholder="Filter files" hidden aria-label="Filter files">
     <select id="dsort" hidden aria-label="Sort files"><option value="new">Newest</option><option value="size">Largest</option><option value="name">Name</option></select>
   </nav>
+  <div id="dsel" class="dsel" hidden>
+    <label class="dcheck"><input type="checkbox" id="dselall"><span id="dselcount">0 selected</span></label>
+    <span class="grow"></span>
+    <button id="dseldel" class="ddanger" disabled>Delete</button>
+    <button id="dselcancel" class="dghost">Done</button>
+  </div>
+  <div id="dbulk" class="dbulk" hidden>
+    <button id="dselect" class="dghost">Select</button>
+    <span class="grow"></span>
+    <button id="dclear" class="dghost" hidden>Clear finished</button>
+  </div>
   <ul id="jobs" class="dlist"></ul>
   <ul id="files" class="dlist" hidden></ul>
 </aside>
