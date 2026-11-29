@@ -768,7 +768,7 @@ function openWatch() {
 function closeWatch() {
   stopMse();
   detachAudio();
-  $("wq").hidden = true; $("wqmenu").hidden = true;
+  $("wq").hidden = true; $("wqmenu").hidden = true; $("wstream").hidden = true;
   savePos();
   clearTimeout(jobTimer);
   job = null;
@@ -1107,6 +1107,14 @@ function playFile(name, meta, fromLive = false, startAt = null) {
   if (meta && meta.thumb) { $("wposter").src = `/api/thumb/${enc(name)}`; $("wposter").hidden = false; }
   setupSound(name, meta);
   setupQuality(name, meta);
+  $("wstream").hidden = false;
+  $("wstream").onclick = async () => {
+    const at = Math.floor(pvideo.currentTime || 0);
+    const r = await fetch(`/api/library/${enc(name)}/stream`, { method: "POST" }).catch(() => null);
+    if (!r || !r.ok) { note("The server player could not start."); return; }
+    closeWatch();
+    streamTip(at);
+  };
   gate.need = 0; gate.want = wasPlaying; gate.holding = false;
   stopMse();
   pvideo.autoplay = wasPlaying;
@@ -1408,6 +1416,34 @@ async function switchQuality(name, meta, h) {
     }
   }
 }
+
+// ---------- "Play in the stream" helper + speed while watching ----------
+function streamTip(at) {
+  const t = el("div", { class: "pill", style: "bottom:60px;padding:10px 16px;font-size:13px" },
+    "Playing in the browser stream · Space: pause · ←/→: seek · F: full screen · Q: stop");
+  document.body.append(t);
+  setTimeout(() => t.remove(), 9000);
+  sink.focus({ preventScroll: true });
+}
+// While the watch page is open, "You ↓" shows how fast the video itself reaches you.
+let wPrev = null;
+setInterval(() => {
+  if (!watching) { wPrev = null; return; }
+  const b = pvideo.buffered;
+  let end = 0;
+  for (let i = 0; i < b.length; i++) end = Math.max(end, b.end(i));
+  const now = performance.now();
+  const meta = (library.find((x) => x.name === current) || {}).meta || {};
+  const size = (library.find((x) => x.name === current) || {}).size || 0;
+  const dur = pvideo.duration && isFinite(pvideo.duration) ? pvideo.duration : meta.duration;
+  const bps = size && dur ? (size * 8) / dur : 0;
+  if (wPrev && bps && end >= wPrev.end) {
+    const got = ((end - wPrev.end) * bps) / ((now - wPrev.t) / 1000);
+    $("yrx").textContent = rate(got);
+    $("ytx").textContent = "–";
+  }
+  wPrev = { end, t: now };
+}, 1000);
 
 // ---------- start ----------
 showBar(); hideBarSoon();

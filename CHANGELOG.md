@@ -4,6 +4,10 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Added
+- "Play in the stream": play a saved video on the server through the adaptive browser stream. It's lighter for slow connections and never buffers.
+- The speed meter also shows on the watch page, with the video's own download speed.
+
 ## [0.3.0] - 2026-11-29
 
 ### Added
