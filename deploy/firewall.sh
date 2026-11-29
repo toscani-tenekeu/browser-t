@@ -25,6 +25,9 @@ for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.
   iptables -A BROWSER_T -d "$net" -j REJECT
 done
 for ip in $(ip -4 -o addr show | awk '{print $4}' | cut -d/ -f1); do
+  # Websites hosted on this same server stay reachable through the public web ports
+  # (nginx is public anyway); every other local port stays blocked.
+  case "$ip" in 127.*|10.*|172.*|192.168.*) ;; *) iptables -A BROWSER_T -d "$ip" -p tcp -m multiport --dports 80,443 -j RETURN ;; esac
   iptables -A BROWSER_T -d "$ip" -j REJECT
 done
 
@@ -34,6 +37,7 @@ if command -v ip6tables >/dev/null 2>&1 && [ -e /proc/net/if_inet6 ]; then
     ip6tables -A BROWSER_T -d "$net" -j REJECT
   done
   for ip in $(ip -6 -o addr show scope global | awk '{print $4}' | cut -d/ -f1); do
+    ip6tables -A BROWSER_T -d "$ip" -p tcp -m multiport --dports 80,443 -j RETURN
     ip6tables -A BROWSER_T -d "$ip" -j REJECT
   done
 fi
