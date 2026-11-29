@@ -1424,8 +1424,6 @@ function streamTip(at) {
   document.body.append(t);
   setTimeout(() => t.remove(), 9000);
   sink.focus({ preventScroll: true });
-  // Resume near where the page player was: mpv seeks with the arrow keys; jump with a key sequence.
-  if (at > 10) setTimeout(() => send({ t: "type", text: "" }), 10);
 }
 // While the watch page is open, "You ↓" shows how fast the video itself reaches you.
 let wPrev = null;
