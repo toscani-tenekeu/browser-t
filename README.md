@@ -4,7 +4,7 @@
 
 <h1 align="center">browser-t</h1>
 
-<p align="center">A real Chrome on your server, streamed to any browser tab.<br>Browse, download and watch at data-center speed, from a slow connection.</p>
+<p align="center"><b>Fast internet, even on a slow connection.</b><br>Your browser runs on your server and its data-center connection does the heavy lifting.<br>You just see the screen, using a fraction of the data.</p>
 
 <p align="center">
   <a href="https://github.com/toscani-tenekeu/browser-t/releases"><img alt="Release" src="https://img.shields.io/github/v/release/toscani-tenekeu/browser-t?label=release"></a>
