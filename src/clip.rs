@@ -39,6 +39,8 @@ pub struct ClipHandle {
     live: Arc<Mutex<Option<Live>>>,
     owned: Arc<Mutex<String>>,
     pub last_cursor: Arc<Mutex<Option<Arc<str>>>>,
+    /// Last text copied inside the remote browser, with a counter that changes on every copy.
+    remote: Arc<Mutex<(u64, String)>>,
 }
 
 impl ClipHandle {
@@ -47,6 +49,7 @@ impl ClipHandle {
             live: Arc::new(Mutex::new(None)),
             owned: Arc::new(Mutex::new(String::new())),
             last_cursor: Arc::new(Mutex::new(None)),
+            remote: Arc::new(Mutex::new((0, String::new()))),
         };
         let h2 = h.clone();
         std::thread::Builder::new()
@@ -76,6 +79,26 @@ impl ClipHandle {
             Ok(())
         })();
         ok.is_ok()
+    }
+
+    /// Counter of remote copies; compare before and after to see a new copy.
+    pub fn remote_seq(&self) -> u64 {
+        self.remote.lock().unwrap().0
+    }
+
+    /// Wait up to `timeout` for a remote copy newer than `seq`.
+    pub async fn wait_remote(&self, seq: u64, timeout: std::time::Duration) -> Option<String> {
+        let end = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < end {
+            {
+                let rm = self.remote.lock().unwrap();
+                if rm.0 > seq {
+                    return Some(rm.1.clone());
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        None
     }
 
     fn session(&self, display: &str, events: &broadcast::Sender<Push>) -> anyhow::Result<()> {
@@ -139,6 +162,11 @@ impl ClipHandle {
                     let r = conn.get_property(true, win, atoms.prop, AtomEnum::ANY, 0, (MAX_CLIP / 4) as u32)?.reply()?;
                     if r.type_ != atoms.incr && !r.value.is_empty() {
                         let text = String::from_utf8_lossy(&r.value).into_owned();
+                        {
+                            let mut rm = self.remote.lock().unwrap();
+                            rm.0 += 1;
+                            rm.1 = text.clone();
+                        }
                         let msg = serde_json::json!({"t": "clip", "text": text}).to_string();
                         let _ = events.send(Push::Msg(msg.into()));
                     }

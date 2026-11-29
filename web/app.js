@@ -9,6 +9,7 @@ let settings = { fps: 30, kbps: 4000, width: 1600, height: 900 };
 let retry = 0, stopped = false, remoteQueue = Promise.resolve();
 const pressed = new Map(); // KeyboardEvent.code -> keysym
 let pendingClip = null;
+let watching = false; // the HD player is open
 let cap = 10000, target = 10000, sentKbps = 0; // adaptive bitrate (kbps)
 const fitOff = () => { try { return localStorage.getItem("bt-fit") === "off"; } catch { return false; } };
 
@@ -261,6 +262,7 @@ function isPaste(e) {
   return ((e.ctrlKey || e.metaKey) && !e.altKey && (e.key === "v" || e.key === "V")) || (e.shiftKey && e.key === "Insert");
 }
 sink.addEventListener("keydown", (e) => {
+  if (watching) return;
   if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "AltGraph") {
     // Windows sends a fake Ctrl with AltGr; drop it so the character arrives clean.
@@ -276,11 +278,13 @@ sink.addEventListener("keydown", (e) => {
   send({ t: "k", ks, d: true });
 });
 sink.addEventListener("keyup", (e) => {
+  if (watching) return;
   const ks = pressed.get(e.code);
   if (ks !== undefined) { pressed.delete(e.code); send({ t: "k", ks, d: false }); e.preventDefault(); }
   flushClip();
 });
 sink.addEventListener("paste", (e) => {
+  if (watching) return;
   e.preventDefault();
   const text = e.clipboardData && e.clipboardData.getData("text/plain");
   if (text) send({ t: "paste", text });
@@ -341,7 +345,7 @@ $("restart").onclick = async () => { $("menu").hidden = true; await fetch("/api/
 $("logout").onclick = async () => { await fetch("/api/logout", { method: "POST" }); location.href = "/login"; };
 
 // ---------- live stats + adaptive bitrate ----------
-let prev = null, calm = 0;
+let prev = null, calm = 0, statTick = 0;
 setInterval(async () => {
   if (!pc) return;
   const stats = await pc.getStats().catch(() => null);
@@ -365,13 +369,22 @@ setInterval(async () => {
     const loss = dl + dr > 0 ? dl / (dl + dr) : 0;
     const jb = now.jbn > prev.jbn ? ((now.jbd - prev.jbd) / (now.jbn - prev.jbn)) * 1000 : 0;
     const froze = now.freezes > prev.freezes;
-    $("live").textContent = `${Math.round(fps)} fps · ${mbps.toFixed(1)} Mbps`;
+    $("sfps").textContent = Math.round(fps);
+    $("smbps").textContent = rate(mbps * 1e6);
     $("yrx").textContent = rate(mbps * 1e6);
     // Back off quickly when the connection struggles, climb back slowly when it is calm.
     if (loss > 0.02 || jb > 120 || froze) { target = Math.max(800, target * 0.7); calm = 0; }
     else if (loss < 0.005 && jb < 60) { if (++calm >= 3) target = Math.min(cap, target * 1.12 + 250); }
     else calm = 0;
-    setBitrate(target);
+    setBitrate(watching ? 400 : target);
+    // Every 5 s, report what this device really gets, for diagnosis in the server log.
+    if (++statTick % 5 === 0 && ws && ws.readyState === 1) {
+      const dec = v.framesDecoded ? (v.totalDecodeTime || 0) / v.framesDecoded * 1000 : 0;
+      ws.send(JSON.stringify({ t: "stats", fps: Math.round(fps), mbps: +mbps.toFixed(2), loss: +(loss * 100).toFixed(2),
+        jb: Math.round(jb), rtt: rtt == null ? null : Math.round(rtt), target: Math.round(target), cap,
+        size: `${v.frameWidth}x${v.frameHeight}`, dropped: v.framesDropped || 0, freezes: v.freezeCount || 0,
+        decode_ms: +dec.toFixed(1), decoder: v.decoderImplementation || "", window: `${innerWidth}x${innerHeight}@${devicePixelRatio}` }));
+    }
   }
   prev = now;
 }, 1000);
@@ -391,11 +404,12 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 function showNet(m) {
   $("srx").textContent = rate(m.rx);
   $("stx").textContent = rate(m.tx);
+  $("mtot").textContent = size(m.mrx + m.mtx);
   $("mrx").textContent = size(m.mrx);
   $("mtx").textContent = size(m.mtx);
   const d = new Date(m.since * 1000);
   const label = d.getUTCDate() === 1 ? MONTHS[d.getUTCMonth()] : `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}+`;
-  $("mlabel").textContent = `Server ${label}`;
+  $("mlabel").textContent = `Server · ${label}`;
   $("month").title = `Server data used since ${d.toUTCString().slice(5, 16)} UTC (download / upload)`;
 }
 (() => {
@@ -466,7 +480,7 @@ async function refreshPanel() {
     const row = el("div", { class: "row" }, x.partial ? `Downloading… ${fmt(x.size)}` : fmt(x.size));
     if (!x.partial) {
       row.append(el("a", { href, download: x.name }, "Save to this device"));
-      if (MEDIA.test(x.name)) row.append(el("a", { href: href + "?inline=1", target: "_blank", rel: "noopener" }, "Play"));
+      if (MEDIA.test(x.name)) row.append(el("button", { onclick: () => { openPlayer(); playFile(x.name); } }, "Play"));
       row.append(el("button", { onclick: async () => { await fetch(`/api/files/${encodeURIComponent(x.name)}`, { method: "DELETE" }); refreshPanel(); } }, "Delete"));
     }
     files.append(el("li", {}, el("span", { class: "name" }, x.name), row));
@@ -491,3 +505,87 @@ $("fetch").onsubmit = async (e) => {
 showBar(); hideBarSoon();
 sink.focus();
 connect();
+
+// ---------- Watch in HD ----------
+// The server fetches the original video (yt-dlp) at its own speed; it then plays here, buffered, in full quality.
+let hdJob = null, hdTimer = 0, wasMuted = true;
+const pvideo = $("pvideo");
+$("hd").onclick = () => {
+  const m = $("hdmenu");
+  m.style.left = $("hd").offsetLeft + "px";
+  m.hidden = !m.hidden;
+};
+document.querySelectorAll("#hdmenu [data-h]").forEach((b) => {
+  b.onclick = () => { $("hdmenu").hidden = true; watchHD(+b.dataset.h); };
+});
+function pmsg(text, sub = "", pct = null) {
+  $("pwait").hidden = false;
+  $("pmsg").textContent = text;
+  $("psub").textContent = sub;
+  $("pbar").parentElement.style.visibility = pct == null ? "hidden" : "visible";
+  $("pbar").style.width = (pct || 0) + "%";
+}
+function openPlayer() {
+  watching = true;
+  releaseAll();
+  wasMuted = video.muted;
+  video.muted = true;
+  setBitrate(400); // keep the live stream light while the video plays
+  $("player").hidden = false;
+  $("psave").hidden = true;
+  $("ptitle").textContent = "Watch in HD";
+  $("bar").classList.remove("show");
+}
+function closePlayer() {
+  clearTimeout(hdTimer);
+  hdJob = null;
+  pvideo.pause();
+  pvideo.removeAttribute("src");
+  pvideo.load();
+  $("player").hidden = true;
+  watching = false;
+  video.muted = wasMuted;
+  setBitrate(target);
+  sink.focus({ preventScroll: true });
+}
+$("pclose").onclick = closePlayer;
+document.addEventListener("keydown", (e) => { if (watching && e.key === "Escape" && !document.fullscreenElement) closePlayer(); });
+async function watchHD(height) {
+  openPlayer();
+  pmsg("Reading the address of the open tab…");
+  let j = {};
+  try {
+    const r = await fetch("/api/video", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ height }) });
+    j = await r.json().catch(() => ({}));
+    if (!r.ok) return pmsg(j.error || "The video could not be fetched.", "Close this window and try again.");
+  } catch { return pmsg("The server could not be reached."); }
+  hdJob = j.id;
+  pmsg("Getting the video…", j.url, 0);
+  pollHD();
+}
+async function pollHD() {
+  if (hdJob == null) return;
+  const list = await fetch("/api/fetches").then((r) => r.json()).catch(() => null);
+  const x = list && list.find((f) => f.id === hdJob);
+  if (!x) { hdTimer = setTimeout(pollHD, 800); return; }
+  if (x.status === "running") {
+    const pct = x.size ? Math.min(99, (x.done / x.size) * 100) : 0;
+    pmsg(x.name || "Getting the video…", x.size ? `The server is fetching it: ${fmt(x.done)} of ${fmt(x.size)}` : "The server is preparing the video…", pct);
+    hdTimer = setTimeout(pollHD, 600);
+  } else if (x.status === "done") {
+    playFile(x.name);
+  } else {
+    pmsg(x.error || "The video could not be fetched.", "Close this window and try again, or try a lower quality.");
+  }
+}
+function playFile(name) {
+  const src = `/files/${encodeURIComponent(name)}`;
+  $("ptitle").textContent = name.replace(/\.[a-z0-9]+$/i, "");
+  $("psave").href = src;
+  $("psave").setAttribute("download", name);
+  $("psave").hidden = false;
+  $("pwait").hidden = true;
+  pvideo.src = src + "?inline=1";
+  pvideo.play().catch(() => {});
+  pvideo.focus();
+}

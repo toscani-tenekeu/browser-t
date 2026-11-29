@@ -8,6 +8,7 @@ mod input;
 mod net;
 mod netmeter;
 mod stream;
+mod video;
 mod ws;
 
 use anyhow::{Context, Result};
@@ -149,6 +150,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         .route("/api/fetch", post(files::fetch_start))
         .route("/api/fetches", get(files::fetch_list))
         .route("/api/fetches/{id}", delete(files::fetch_cancel))
+        .route("/api/video", post(video::start))
         .route("/ws", get(ws::handler))
         .with_state(app);
 

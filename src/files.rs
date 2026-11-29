@@ -21,6 +21,15 @@ use tracing::{info, warn};
 #[derive(Default)]
 pub struct Fetches(Mutex<HashMap<i64, CancellationToken>>);
 
+impl Fetches {
+    pub fn insert(&self, id: i64, t: CancellationToken) {
+        self.0.lock().unwrap().insert(id, t);
+    }
+    pub fn remove(&self, id: i64) {
+        self.0.lock().unwrap().remove(&id);
+    }
+}
+
 pub fn free_bytes(path: &std::path::Path) -> u64 {
     let Ok(c) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else { return 0 };
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
@@ -30,7 +39,7 @@ pub fn free_bytes(path: &std::path::Path) -> u64 {
     s.f_bavail as u64 * s.f_frsize as u64
 }
 
-fn used_bytes(dir: &std::path::Path) -> u64 {
+pub fn used_bytes(dir: &std::path::Path) -> u64 {
     std::fs::read_dir(dir)
         .map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
         .unwrap_or(0)

@@ -134,10 +134,15 @@ async fn session(app: Arc<App>, socket: WebSocket) {
     };
     info!("viewer {id} connected ({w}x{h}, {fps} fps, up to {kbps} kbps, {})", if profile.is_empty() { "baseline" } else { profile.as_str() });
     let mut bus = stream.pipeline.bus().expect("bus").stream();
+    let mut diag = tokio::time::interval(Duration::from_secs(5));
+    let mut last_enc = 0u64;
 
     loop {
         tokio::select! {
             m = rx.next() => match m {
+                Some(Ok(Message::Text(t))) if t.starts_with(r#"{"t":"stats""#) => {
+                    if t.len() < 600 { info!("viewer {id} client {}", &t[13..t.len() - 1]); }
+                }
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<In>(&t) {
                     Ok(In::Answer { sdp }) => { if let Err(e) = stream.set_answer(&sdp) { warn!("answer: {e}"); } }
                     Ok(In::Ice { mline, cand }) => stream.add_ice(mline, &cand),
@@ -160,6 +165,11 @@ async fn session(app: Arc<App>, socket: WebSocket) {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(_) => break,
             },
+            _ = diag.tick() => {
+                let n = stream.encoded.load(Ordering::Relaxed);
+                info!("viewer {id} server encoded {:.1} fps", (n - last_enc) as f64 / 5.0);
+                last_enc = n;
+            }
             b = bus.next() => {
                 if let Some(msg) = b {
                     if let gst::MessageView::Error(err) = msg.view() {
