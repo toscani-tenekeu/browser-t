@@ -48,9 +48,14 @@ function layout() {
 window.addEventListener("resize", layout);
 
 // ---------- connection ----------
-function show(text, button) {
+// Loading screen: a spinner and a short label; with `button`, a title, an explanation and an action.
+function show(text, button, sub = "") {
   ovtext.textContent = text;
+  $("ovsub").textContent = sub;
+  $("ovspin").hidden = !!button;
+  $("ovicon").hidden = !button;
   ovbtn.hidden = !button;
+  if (button) ovbtn.textContent = typeof button === "string" ? button : "Reconnect";
   overlay.hidden = false;
 }
 
@@ -63,6 +68,7 @@ async function loadState() {
   cap = +$("q").value; target = Math.min(target, cap) || cap;
   $("fps").value = String(settings.fps);
   setResSelect(settings.width, settings.height);
+  syncSettings();
 }
 
 function setResSelect(w, h) {
@@ -80,13 +86,13 @@ function send(o) {
 
 async function connect() {
   stopped = false;
-  show("Connecting…");
+  show("Connecting");
   try { await loadState(); } catch { return later(); }
   // First connection from this window: make the remote screen match it exactly.
   if (!fitOff()) {
     const want = wanted();
     if (want.width !== settings.width || want.height !== settings.height || Math.abs(want.scale - (settings.scale || 1)) > 0.01) {
-      show("Matching your screen…");
+      show("Matching your screen");
       await fetch("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(want) }).catch(() => {});
       await new Promise((r) => setTimeout(r, 1500));
     }
@@ -99,7 +105,7 @@ async function connect() {
 
 function later() {
   const d = Math.min(10000, 800 * 2 ** retry++);
-  show("Reconnecting…");
+  show("Reconnecting");
   setTimeout(connect, d);
 }
 
@@ -126,13 +132,13 @@ function newPeer(stun) {
   pc.onconnectionstatechange = () => {
     const s = pc && pc.connectionState;
     if (s === "connected") { overlay.hidden = true; retry = 0; if (video.muted) $("unmute").hidden = false; }
-    if (s === "failed") { show("Video connection failed. Is UDP blocked on this network?", true); ws && ws.close(); }
+    if (s === "failed") { show("Can't reach the video stream", "Try again", "Your network may be blocking it. Check your connection and try again."); ws && ws.close(); }
   };
 }
 
 function onMessage(m) {
   switch (m.t) {
-    case "starting": show("Starting the browser…"); break;
+    case "starting": show("Starting the browser"); break;
     case "screen":
       W = m.w; H = m.h; setResSelect(W, H); layout();
       newPeer(m.stun);
@@ -151,12 +157,12 @@ function onMessage(m) {
     case "cursor": setCursor(m); break;
     case "net": showNet(m); break;
     case "clip": gotClip(m.text); lastRemoteCopy = m.text; break;
-    case "restart": show("Restarting…"); break;
+    case "restart": show("Restarting"); break;
     case "kicked":
       stopped = true;
-      show("This browser was opened in another tab or device.", true);
+      show("Opened somewhere else", "Use it here", "This browser is now open in another tab or on another device.");
       break;
-    case "error": show(m.msg || "Error", true); stopped = true; break;
+    case "error": show("Something went wrong", "Try again", m.msg || ""); stopped = true; break;
   }
 }
 ovbtn.onclick = () => { retry = 0; if (ws) { stopped = true; ws.close(); } setTimeout(connect, 100); };
@@ -331,7 +337,7 @@ $("res").onchange = async () => {
     [w, h] = v.split("x").map(Number);
   }
   if (w === W && h === H && Math.abs(scale - (settings.scale || 1)) < 0.01) return setResSelect(W, H);
-  show("Changing screen size…");
+  show("Changing screen size", false, "Chrome restarts; your tabs come back.");
   await saveSettings({ width: w, height: h, scale });
 };
 $("fs").onclick = async () => {
@@ -563,6 +569,7 @@ $("tfile").onchange = () => {
 
 function setTab(t) {
   dtab = t;
+  if (t !== "files" && selectMode) { selectMode = false; selected.clear(); $("dsel").hidden = true; }
   document.querySelectorAll(".dtabs [data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
   $("jobs").hidden = t !== "active";
   $("files").hidden = t !== "files";
@@ -620,6 +627,14 @@ function jobRow(x) {
   return el("li", { class: "ditem" }, iconBox(kind, thumb), el("div", { class: "dmain" }, ...kids), acts);
 }
 
+function visibleFiles() {
+  if (!lastFiles) return [];
+  const q = $("dfilter").value.trim().toLowerCase();
+  const sort = $("dsort").value;
+  return lastFiles.files.filter((f) => !f.partial && (!q || f.name.toLowerCase().includes(q)))
+    .sort((a, b) => sort === "size" ? b.size - a.size : sort === "name" ? a.name.localeCompare(b.name) : b.mtime - a.mtime);
+}
+
 function render() {
   if (!lastFiles) return;
   const recent = Date.now() / 1000 - 3600 * 6;
@@ -627,6 +642,9 @@ function render() {
   // Downloads started inside Chrome are files still named *.crdownload.
   const chromeParts = lastFiles.files.filter((f) => f.partial);
   const files = lastFiles.files.filter((f) => !f.partial);
+  $("dbulk").hidden = selectMode || (dtab === "files" ? !files.length : !lastJobs.some((x) => x.status === "done"));
+  $("dselect").hidden = dtab !== "files";
+  $("dclear").hidden = dtab !== "active" || !lastJobs.some((x) => x.status === "done");
   const running = jobs.filter((x) => x.status === "running").length + chromeParts.length;
   $("nact").textContent = running ? String(running) : "";
   $("nfiles").textContent = files.length ? String(files.length) : "";
@@ -643,10 +661,7 @@ function render() {
     for (const x of jobs) ul.append(jobRow(x));
     if (!ul.children.length) ul.append(el("li", { class: "dempty" }, "Nothing in progress.", el("br"), "Paste a link above, or download something in the browser: it lands here."));
   } else {
-    const q = $("dfilter").value.trim().toLowerCase();
-    const sort = $("dsort").value;
-    const list = files.filter((f) => !q || f.name.toLowerCase().includes(q))
-      .sort((a, b) => sort === "size" ? b.size - a.size : sort === "name" ? a.name.localeCompare(b.name) : b.mtime - a.mtime);
+    const list = visibleFiles();
     const ul = $("files");
     ul.replaceChildren();
     for (const f of list) {
@@ -661,8 +676,22 @@ function render() {
         refreshPanel();
       }, "danger"));
       const when = new Date(f.mtime * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-      ul.append(el("li", { class: "ditem" }, iconBox(media ? "video" : "file", media ? f.name : null),
-        el("div", { class: "dmain" }, el("div", { class: "dname", title: f.name }, f.name), el("div", { class: "dsub" }, `${fmt(f.size)} · ${when}`)), acts));
+      const info = el("div", { class: "dmain" }, el("div", { class: "dname", title: f.name }, f.name), el("div", { class: "dsub" }, `${fmt(f.size)} · ${when}`));
+      if (selectMode) {
+        const box = el("input", { type: "checkbox", "aria-label": `Select ${f.name}` });
+        box.checked = selected.has(f.name);
+        const li = el("li", { class: "ditem sel" + (box.checked ? " on" : "") }, box, iconBox(media ? "video" : "file", media ? f.name : null), info);
+        li.onclick = (e) => {
+          if (e.target !== box) box.checked = !box.checked;
+          if (box.checked) selected.add(f.name); else selected.delete(f.name);
+          li.classList.toggle("on", box.checked);
+          $("dselall").checked = selected.size === list.length;
+          updateSel();
+        };
+        ul.append(li);
+        continue;
+      }
+      ul.append(el("li", { class: "ditem" }, iconBox(media ? "video" : "file", media ? f.name : null), info, acts));
     }
     if (!list.length) ul.append(el("li", { class: "dempty" }, q ? "No file matches this filter." : "No files yet."));
   }
@@ -1154,6 +1183,63 @@ async function showResults(q) {
 $("wsform").onsubmit = (e) => { e.preventDefault(); showResults($("wsearch").value.trim()); };
 $("wsearch").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); $("wsearch").value = ""; hideResults(); } });
 
+
+// ---------- settings popover ----------
+function syncSettings() {
+  const q = $("q").value, f = $("fps").value;
+  document.querySelectorAll("#qseg [data-v]").forEach((b) => { b.classList.toggle("on", b.dataset.v === q); b.setAttribute("aria-checked", String(b.dataset.v === q)); });
+  document.querySelectorAll("#fseg [data-v]").forEach((b) => { b.classList.toggle("on", b.dataset.v === f); b.setAttribute("aria-checked", String(b.dataset.v === f)); });
+  $("qhint").textContent = `Up to ${+q / 1000} Mbps for the browser. It lowers itself when your connection struggles.`;
+  $("meterswitch").setAttribute("aria-checked", $("meterbtn").getAttribute("aria-pressed") || "true");
+}
+document.querySelectorAll("#qseg [data-v], #fseg [data-v]").forEach((b) => {
+  b.onclick = () => {
+    const sel = b.parentElement.id === "qseg" ? $("q") : $("fps");
+    if (sel.value === b.dataset.v) return;
+    sel.value = b.dataset.v;
+    sel.dispatchEvent(new Event("change"));
+    syncSettings();
+  };
+});
+$("meterswitch").onclick = () => { $("meterbtn").click(); syncSettings(); };
+$("more").addEventListener("click", syncSettings);
+
+// ---------- downloads: select several files ----------
+let selectMode = false;
+const selected = new Set();
+function updateSel() {
+  $("dselcount").textContent = selected.size ? `${selected.size} selected` : "Select files";
+  $("dseldel").disabled = !selected.size;
+  $("dseldel").textContent = selected.size ? `Delete ${selected.size}` : "Delete";
+}
+function setSelectMode(on) {
+  selectMode = on;
+  selected.clear();
+  $("dsel").hidden = !on;
+  $("dselall").checked = false;
+  updateSel();
+  render();
+}
+$("dselect").onclick = () => setSelectMode(true);
+$("dselcancel").onclick = () => setSelectMode(false);
+$("dselall").onchange = () => {
+  const names = visibleFiles().map((f) => f.name);
+  if ($("dselall").checked) names.forEach((n) => selected.add(n)); else selected.clear();
+  updateSel(); render();
+};
+$("dseldel").onclick = async () => {
+  const names = [...selected];
+  if (!names.length || !confirm(`Delete ${names.length} file${names.length > 1 ? "s" : ""} from the server?`)) return;
+  $("dseldel").disabled = true;
+  for (const n of names) await fetch(`/api/files/${encodeURIComponent(n)}`, { method: "DELETE" }).catch(() => {});
+  setSelectMode(false);
+  refreshPanel();
+};
+$("dclear").onclick = async () => {
+  const done = lastJobs.filter((x) => x.status === "done");
+  for (const x of done) await fetch(`/api/fetches/${x.id}`, { method: "DELETE" }).catch(() => {});
+  refreshPanel();
+};
 
 // ---------- start ----------
 showBar(); hideBarSoon();
