@@ -19,6 +19,8 @@ pub enum InEv {
     Key(u32, bool),
     Type(String),
     PasteKey,
+    /// Copy the current tab's address: Ctrl+L, Ctrl+C, Escape.
+    CopyUrl,
     ReleaseAll,
 }
 
@@ -208,6 +210,20 @@ impl Injector {
                     };
                     self.tap(ks)?;
                 }
+            }
+            InEv::CopyUrl => {
+                for (_, kc) in std::mem::take(&mut self.pressed) {
+                    self.fake(KEY_RELEASE_EVENT, kc, 0, 0)?;
+                }
+                self.key(CTRL_L, true)?;
+                self.tap('l' as u32)?;
+                self.conn.flush()?;
+                std::thread::sleep(Duration::from_millis(60));
+                self.tap('c' as u32)?;
+                self.key(CTRL_L, false)?;
+                self.conn.flush()?;
+                std::thread::sleep(Duration::from_millis(60));
+                self.tap(0xff1b)?; // Escape: leave the address bar
             }
             InEv::PasteKey => {
                 let had_ctrl = self.pressed.contains_key(&CTRL_L) || self.pressed.contains_key(&CTRL_R);

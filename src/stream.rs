@@ -11,6 +11,8 @@ pub type OnInput = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct Stream {
     pub pipeline: gst::Pipeline,
+    /// Frames that came out of the encoder (for diagnostics).
+    pub encoded: Arc<std::sync::atomic::AtomicU64>,
     webrtc: gst::Element,
     venc: gst::Element,
     _dc: Option<gst_webrtc::WebRTCDataChannel>,
@@ -57,6 +59,15 @@ impl Stream {
             .map_err(|_| anyhow!("not a pipeline"))?;
         let webrtc = pipeline.by_name("webrtc").ok_or_else(|| anyhow!("no webrtcbin"))?;
         let venc = pipeline.by_name("venc").ok_or_else(|| anyhow!("no encoder"))?;
+
+        let encoded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        if let Some(pad) = venc.static_pad("src") {
+            let c = encoded.clone();
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        }
 
         // Keep media on a fixed UDP port range so the firewall can allow it.
         let ice = webrtc.property::<glib::Object>("ice-agent");
@@ -123,7 +134,7 @@ impl Stream {
             None => warn!("no data channel; input goes over the WebSocket"),
         }
 
-        Ok(Stream { pipeline, webrtc, venc, _dc: dc })
+        Ok(Stream { pipeline, encoded, webrtc, venc, _dc: dc })
     }
 
     pub fn set_answer(&self, sdp: &str) -> Result<()> {

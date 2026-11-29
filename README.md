@@ -8,6 +8,8 @@ Pages load at your server's speed, not your home connection's. Downloads land on
 - **Low delay:** the screen is sent as H.264 video over WebRTC, the same method cloud gaming uses. Sound comes with it as Opus. The delay is your ping plus about 30-50 ms.
 - **Native feel:** the mouse cursor is drawn by your own browser, so it never lags. Copy and paste work both ways, and the keyboard handles AZERTY, AltGr and dead keys.
 - **Server-side downloads:** anything Chrome downloads, or any link you paste in the Downloads panel, is saved on the server. You get resumable downloads to your device, a play button for video and audio, a quota and automatic cleanup.
+- **Watch in HD:** on a video page, the server fetches the original file with yt-dlp in seconds, at its own speed. The video then plays in your own browser's player, buffered, in full quality (AV1 or VP9 when possible, around 2 Mbit/s for 1080p60). Live re-encoding can't match that on a slow or distant connection.
+- **Speed meter:** a small draggable box shows live server and viewer speeds. The toolbar shows the server's data use this month.
 - **One password:** argon2 hashing, rate-limited sign-in, and HttpOnly SameSite=Strict cookies.
 - **Safe by default:** a firewall chain stops the browser and the downloader from reaching the server's own services or private networks.
 
@@ -73,7 +75,7 @@ Screen size, frame rate and bitrate are changed from the toolbar. Click the smal
 
 - **Shortcuts like Ctrl+T and Ctrl+W:** your local browser keeps these. In Chrome or Edge, click **Full screen** in the toolbar and they go to the remote Chrome. Firefox does not allow this, so use the remote Chrome's own buttons.
 - **"Sign in to confirm you're not a bot" on YouTube:** server IPs get this. Sign in to your Google account inside the remote Chrome.
-- **Video is still limited by your own connection:** the server loads and buffers instantly, but the picture still has to reach you. Lower the quality in the toolbar on slow links.
+- **For videos, use Watch in HD:** the live stream is built for browsing, and its moving pictures are limited by your connection's speed and ping. Watch in HD plays the original file at full quality instead. yt-dlp updates itself with `sudo yt-dlp -U`; run it when a site stops working.
 - **Only one viewer at a time:** opening it on another device takes over the session.
 
 ## Development
