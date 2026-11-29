@@ -335,3 +335,10 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 .ovbox.plain { background: transparent; border: 0; box-shadow: none; padding: 0; }
 .ovbox.plain .ovtext { text-shadow: 0 1px 3px rgba(0,0,0,.7); }
 .ovbox.plain .ring { border-color: rgba(255,255,255,.25); border-top-color: #fff; filter: drop-shadow(0 1px 2px rgba(0,0,0,.6)); }
+
+/* stop button for "Play in the stream" (bottom left, like the speed meter) */
+.pstop { position: fixed; left: 14px; bottom: 14px; z-index: 35; display: inline-flex; align-items: center; gap: 7px; height: 30px; padding: 0 12px;
+  border-radius: 8px; border: 1px solid rgba(255,255,255,.1); background: rgba(12,14,18,.7); color: #f1f3f7; font-size: 12px;
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); cursor: pointer; }
+.pstop:hover { background: rgba(179,38,30,.9); border-color: transparent; }
+.pstop[hidden] { display: none; }

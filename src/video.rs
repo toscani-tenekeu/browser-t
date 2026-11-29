@@ -1025,6 +1025,27 @@ pub async fn stream_play(_: Authed, State(app): State<Arc<App>>, Path(name): Pat
         Ok(child) => {
             info!("player: {name} in the stream");
             *player = Some(child);
+            drop(player);
+            player_state(&app, Some(&name));
+            // Tell the page when mpv ends by itself (Q pressed, end of the film).
+            let app2 = app.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let mut p = app2.player.lock().await;
+                    match p.as_mut() {
+                        Some(c) => {
+                            if let Ok(Some(_)) = c.try_wait() {
+                                *p = None;
+                                drop(p);
+                                player_state(&app2, None);
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            });
             StatusCode::NO_CONTENT.into_response()
         }
         Err(_) => bad("The player (mpv) is not installed on the server."),
@@ -1035,5 +1056,17 @@ pub async fn stream_stop(_: Authed, State(app): State<Arc<App>>) -> StatusCode {
     if let Some(mut p) = app.player.lock().await.take() {
         let _ = p.kill().await;
     }
+    player_state(&app, None);
     StatusCode::NO_CONTENT
+}
+
+/// Is a video playing in the stream right now?
+pub async fn stream_status(_: Authed, State(app): State<Arc<App>>) -> Response {
+    let on = app.player.lock().await.is_some();
+    Json(serde_json::json!({"on": on})).into_response()
+}
+
+fn player_state(app: &App, name: Option<&str>) {
+    let msg = serde_json::json!({"t": "player", "on": name.is_some(), "name": name}).to_string();
+    let _ = app.events.send(crate::Push::Msg(msg.into()));
 }
