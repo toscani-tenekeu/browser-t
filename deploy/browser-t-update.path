@@ -1,0 +1,9 @@
+[Unit]
+Description=Start a browser-t update when the app asks for one
+
+[Path]
+PathChanged=/var/lib/browser-t/update-request
+Unit=browser-t-update.service
+
+[Install]
+WantedBy=multi-user.target

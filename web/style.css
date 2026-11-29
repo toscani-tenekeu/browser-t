@@ -290,3 +290,30 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 .dcheck input, .ditem input[type=checkbox] { width: 16px; height: 16px; accent-color: #0f62fe; margin: 0; cursor: pointer; }
 .ditem.sel { grid-template-columns: 18px 40px 1fr; cursor: pointer; }
 .ditem.sel.on { background: #172033; }
+
+/* watch: own sound controls (when the sound plays from a separate track) */
+.wsound { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px 0 6px; border-radius: 18px; background: #272727; }
+.wsound[hidden] { display: none; }
+.wicon { width: 30px; height: 30px; border: 0; border-radius: 50%; background: transparent; color: #f1f1f1; display: grid; place-items: center; padding: 0; }
+.wicon:hover { background: #3a3a3a; }
+.wicon .wx { display: none; }
+.wicon.muted .wv { display: none; } .wicon.muted .wx { display: inline; }
+#wvol { width: 90px; accent-color: #f1f1f1; }
+#wlang { height: 26px; border-radius: 13px; background: #1c1c1c; border: 1px solid #3a3a3a; color: #f1f1f1; font-size: 12.5px; padding: 0 8px; }
+#wlang[hidden], #wfixaudio[hidden] { display: none; }
+
+/* Messages float over the picture: no dark or blurred backdrop */
+.overlay { background: transparent !important; backdrop-filter: none !important; -webkit-backdrop-filter: none !important; pointer-events: none; }
+.ovbox { pointer-events: auto; background: rgba(18,20,26,.88); border: 1px solid rgba(255,255,255,.08); border-radius: 14px;
+  padding: 16px 22px; box-shadow: 0 12px 40px rgba(0,0,0,.35); gap: 8px; max-width: 340px; }
+.ring { width: 26px; height: 26px; border-width: 2.5px; margin-bottom: 2px; }
+.pwait { background: transparent !important; pointer-events: none; }
+#wposter { opacity: 1 !important; filter: none !important; }
+.pwbox { background: rgba(18,18,18,.85); border-radius: 14px; padding: 14px 20px; max-width: 420px; pointer-events: auto; }
+.pwbox .spin { width: 26px; height: 26px; }
+.stver { color: #8a92a3; font-size: 11.5px; margin-left: 4px; }
+.stbtn { height: 30px; padding: 0 14px; border-radius: 8px; border: 0; background: #0f62fe; color: #fff; font-size: 12.5px; white-space: nowrap; }
+.stbtn:disabled { background: #2a2f3a; color: #8a92a3; }
+.sthint a { color: #8fb4ff; }
+.seg5 button { font-size: 10.5px; letter-spacing: .1px; height: 26px; }
+#fseg button { padding: 0 8px; font-size: 11.5px; }

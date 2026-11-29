@@ -45,6 +45,101 @@ pub struct Meta {
     /// File name of the saved thumbnail inside `.meta/`.
     pub thumb: Option<String>,
     pub fetched_at: i64,
+    /// Sound tracks re-encoded to AAC (inside `.meta/`) when the file's own audio
+    /// can't be played by browsers (AC-3, E-AC-3, DTS…).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio: Vec<AudioTrack>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct AudioTrack {
+    pub lang: String,
+    pub label: String,
+    pub file: String,
+}
+
+/// Audio formats every browser plays.
+const BROWSER_AUDIO: &[&str] = &["aac", "mp3", "opus", "vorbis", "flac"];
+
+/// When the file's audio can't play in a browser, re-encode each audio track (up to 4)
+/// to stereo AAC next to its metadata. Returns the tracks, or none when not needed.
+pub async fn prepare_audio(app: &App, name: &str) -> Vec<AudioTrack> {
+    let path = app.cfg.downloads().join(name);
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=index,codec_name:stream_tags=language,title", "-of", "json"])
+        .arg(&path)
+        .output()
+        .await;
+    let Ok(out) = out else { return Vec::new() };
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let streams = v["streams"].as_array().cloned().unwrap_or_default();
+    if streams.is_empty() || streams.iter().all(|s| BROWSER_AUDIO.contains(&s["codec_name"].as_str().unwrap_or(""))) {
+        return Vec::new();
+    }
+    let dir = meta_dir(app);
+    let _ = tokio::fs::create_dir_all(&dir).await;
+    let mut tracks = Vec::new();
+    for (i, st) in streams.iter().take(4).enumerate() {
+        let lang = st["tags"]["language"].as_str().unwrap_or("und").to_string();
+        let file = format!("{name}.a{i}.m4a");
+        let tmp = dir.join(format!("{file}.part"));
+        let ok = Command::new("nice")
+            .args(["-n", "15", "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&path)
+            .args(["-map", &format!("0:a:{i}"), "-vn", "-sn", "-c:a", "aac", "-b:a", "160k", "-ac", "2", "-movflags", "+faststart", "-f", "mp4", "-y"])
+            .arg(&tmp)
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok && tokio::fs::rename(&tmp, dir.join(&file)).await.is_ok() {
+            let label = match lang.as_str() {
+                "fre" | "fra" | "fr" => "Français".to_string(),
+                "eng" | "en" => "English".to_string(),
+                "spa" | "es" => "Español".to_string(),
+                "ger" | "deu" | "de" => "Deutsch".to_string(),
+                "ita" | "it" => "Italiano".to_string(),
+                "por" | "pt" => "Português".to_string(),
+                "und" => format!("Track {}", i + 1),
+                other => other.to_uppercase(),
+            };
+            tracks.push(AudioTrack { lang, label, file });
+        } else {
+            let _ = tokio::fs::remove_file(&tmp).await;
+        }
+    }
+    tracks
+}
+
+/// Re-encode a saved video's sound for the browser (for files saved before this existed).
+pub async fn audio_prepare(_: Authed, State(app): State<Arc<App>>, Path(name): Path<String>) -> Response {
+    if name.contains('/') || name.starts_with('.') || !app.cfg.downloads().join(&name).is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut meta = read_meta(&app, &name).unwrap_or_else(|| Meta { title: name.clone(), fetched_at: crate::db::now(), ..Default::default() });
+    if !meta.audio.is_empty() {
+        return Json(&meta.audio).into_response();
+    }
+    let tracks = prepare_audio(&app, &name).await;
+    meta.audio = tracks.clone();
+    let _ = tokio::fs::write(meta_dir(&app).join(format!("{name}.json")), serde_json::to_vec(&meta).unwrap_or_default()).await;
+    Json(tracks).into_response()
+}
+
+/// Serve a sound track made by `prepare_audio` (with Range, for seeking).
+pub async fn audio_file(_: Authed, State(app): State<Arc<App>>, Path(file): Path<String>, req: axum::extract::Request) -> Response {
+    if file.contains('/') || file.starts_with('.') || !file.ends_with(".m4a") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = meta_dir(&app).join(&file);
+    if !path.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    use tower::ServiceExt;
+    match tower_http::services::ServeFile::new_with_mime(&path, &"audio/mp4".parse().unwrap()).oneshot(req).await {
+        Ok(r) => r.map(Body::new).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -119,6 +214,9 @@ pub fn remove_meta(app: &App, file: &str) {
     if let Some(m) = read_meta(app, file) {
         if let Some(t) = m.thumb {
             let _ = std::fs::remove_file(dir.join(t));
+        }
+        for a in m.audio {
+            let _ = std::fs::remove_file(dir.join(a.file));
         }
     }
     let _ = std::fs::remove_file(dir.join(format!("{file}.json")));
@@ -329,6 +427,7 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, max_kbps: Op
         vcodec: info["vcodec"].as_str().map(String::from),
         thumb: None,
         fetched_at: crate::db::now(),
+        audio: Vec::new(),
     };
     // A live broadcast: play the original stream through the server, without saving it.
     if info["is_live"].as_bool() == Some(true) {

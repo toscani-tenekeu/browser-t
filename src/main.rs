@@ -46,6 +46,8 @@ pub struct App {
     pub http: reqwest::Client,
     pub fetches: files::Fetches,
     pub videos: video::Jobs,
+    /// Latest GitHub release (tag, page), checked at most once an hour.
+    pub latest: std::sync::Mutex<Option<(std::time::Instant, String, String)>>,
 }
 
 #[derive(Embed)]
@@ -133,6 +135,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         http,
         fetches: files::Fetches::default(),
         videos: video::Jobs::default(),
+        latest: std::sync::Mutex::new(None),
     });
     tokio::spawn(files::janitor(app.clone()));
     netmeter::spawn(app.db.clone(), app.events.clone());
@@ -156,6 +159,8 @@ async fn serve(cfg: config::Config) -> Result<()> {
         .route("/api/fetches/{id}/pause", post(files::fetch_pause))
         .route("/api/fetches/{id}/resume", post(files::fetch_resume))
         .route("/api/speedtest", get(speedtest))
+        .route("/api/version", get(|| async { Json(serde_json::json!({"version": env!("CARGO_PKG_VERSION"), "repo": REPO_URL})) }))
+        .route("/api/update", get(update_info).post(update_start))
         .route("/api/video", post(video::start))
         .route("/api/video/{id}", get(video::status))
         .route("/api/video/{id}/live", get(video::live))
@@ -164,6 +169,8 @@ async fn serve(cfg: config::Config) -> Result<()> {
         .route("/api/rthumb", get(video::rthumb))
         .route("/api/torrent", post(torrent::start).layer(axum::extract::DefaultBodyLimit::max(12 << 20)))
         .route("/api/thumb/{name}", get(video::thumb))
+        .route("/api/audio/{file}", get(video::audio_file))
+        .route("/api/library/{name}/audio", post(video::audio_prepare))
         .route("/ws", get(ws::handler))
         .with_state(app);
 
@@ -312,4 +319,64 @@ async fn speedtest(_: auth::Authed, axum::extract::Query(q): axum::extract::Quer
         axum::body::Body::from_stream(stream),
     )
         .into_response()
+}
+
+const REPO_URL: &str = "https://github.com/toscani-tenekeu/browser-t";
+
+/// Newer version than ours? Compares "1.2.3" style versions.
+fn newer(latest: &str, current: &str) -> bool {
+    let p = |v: &str| v.trim_start_matches('v').split('.').map(|x| x.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    p(latest) > p(current)
+}
+
+/// Installed version, latest release, and the state of the last update.
+async fn update_info(_: auth::Authed, State(app): State<Arc<App>>) -> Response {
+    let cached = app.latest.lock().unwrap().clone();
+    let (tag, page) = match cached {
+        Some((t, tag, page)) if t.elapsed() < std::time::Duration::from_secs(3600) => (tag, page),
+        _ => {
+            let r = app
+                .http
+                .get("https://api.github.com/repos/toscani-tenekeu/browser-t/releases/latest")
+                .header("accept", "application/vnd.github+json")
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await;
+            let v: serde_json::Value = match r {
+                Ok(r) if r.status().is_success() => r.bytes().await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
+                _ => serde_json::Value::Null,
+            };
+            let tag = v["tag_name"].as_str().unwrap_or("").to_string();
+            let page = v["html_url"].as_str().unwrap_or(REPO_URL).to_string();
+            if !tag.is_empty() {
+                *app.latest.lock().unwrap() = Some((std::time::Instant::now(), tag.clone(), page.clone()));
+            }
+            (tag, page)
+        }
+    };
+    let state: serde_json::Value = std::fs::read(app.cfg.data_dir.join("update.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let current = env!("CARGO_PKG_VERSION");
+    Json(serde_json::json!({
+        "current": current,
+        "latest": tag.trim_start_matches('v'),
+        "available": !tag.is_empty() && newer(&tag, current),
+        "notes": page,
+        "state": state,
+    }))
+    .into_response()
+}
+
+/// Ask the root updater (browser-t-update.path) to install the latest release.
+async fn update_start(_: auth::Authed, State(app): State<Arc<App>>) -> Response {
+    let req = app.cfg.data_dir.join("update-request");
+    match std::fs::write(&req, db::now().to_string()) {
+        Ok(()) => {
+            let _ = std::fs::write(app.cfg.data_dir.join("update.json"), br#"{"state":"requested"}"#);
+            StatusCode::ACCEPTED.into_response()
+        }
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "The updater is not installed on this server."}))).into_response(),
+    }
 }

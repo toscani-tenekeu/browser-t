@@ -1,0 +1,7 @@
+[Unit]
+Description=Install the latest browser-t release
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/browser-t/update.sh
