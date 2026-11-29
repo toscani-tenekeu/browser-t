@@ -4,9 +4,10 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-11-29
+
 ### Fixed
 - Loading shows only a spinner and a word; the video player's own buffering indicator is no longer covered.
-
 ## [0.4.0] - 2026-11-29
 
 ### Added
