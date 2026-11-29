@@ -179,10 +179,26 @@ pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<Video
         h if h <= 1080 => 1080,
         _ => 1440,
     };
-    let id = match app.db.fetch_add(parsed.as_str()) {
+    let id = match app.db.fetch_add(parsed.as_str(), "video") {
         Ok(id) => id,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    app.db.fetch_set(id, "opts", &serde_json::json!({"height": height, "max_kbps": max_kbps}).to_string());
+    spawn(app, id, parsed.to_string(), height, max_kbps);
+    Json(serde_json::json!({"id": id, "url": url})).into_response()
+}
+
+/// Resume a paused or failed video: yt-dlp continues its partial files.
+pub fn resume(app: Arc<App>, id: i64, row: &crate::db::FetchRow) {
+    let o: Value = row.opts.as_deref().and_then(|o| serde_json::from_str(o).ok()).unwrap_or_default();
+    let height = o["height"].as_u64().map(|h| h as u32).unwrap_or(1080);
+    let max_kbps = o["max_kbps"].as_u64().map(|k| k as u32);
+    spawn(app, id, row.url.clone(), height, max_kbps);
+}
+
+fn spawn(app: Arc<App>, id: i64, url: String, height: u32, max_kbps: Option<u32>) {
+    let dir = app.cfg.downloads();
+    let room = app.cfg.quota_bytes.saturating_sub(files::used_bytes(&dir));
     let tmp = dir.join(".yt-tmp").join(id.to_string());
     let job = Arc::new(Job {
         state: Mutex::new(JobState { status: "info".into(), ..Default::default() }),
@@ -193,37 +209,32 @@ pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<Video
     app.videos.0.lock().unwrap().insert(id, job.clone());
     let token = CancellationToken::new();
     app.fetches.insert(id, token.clone());
-    let app2 = app.clone();
-    let url2 = parsed.to_string();
     tokio::spawn(async move {
-        let r = run(&app2, &job, id, &url2, height, max_kbps, room, &tmp, token).await;
-        match r {
-            Ok(()) => app2.db.fetch_finish(id, "done", None),
-            Err(e) => {
-                let msg = e.to_string();
-                warn!("video {id}: {msg}");
-                job.set(|s| {
-                    s.status = "failed".into();
-                    s.error = Some(msg.clone());
-                });
-                app2.db.fetch_finish(id, "failed", Some(&msg));
-                let _ = tokio::fs::remove_dir_all(&tmp).await;
-            }
+        let r = run(&app, &job, id, &url, height, max_kbps, room, &tmp, token).await;
+        if let Err(e) = &r {
+            let msg = e.to_string();
+            job.set(|s| {
+                s.status = "failed".into();
+                s.error = Some(msg.clone());
+            });
         }
+        let ok = r.is_ok();
+        files::job_ended(&app, id, r.map(|_| None)).await;
         let is_live = job.get().is_live;
         if !is_live {
             job.live_done.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        app2.fetches.remove(id);
         // Keep the job for a while so an open player can finish switching (hours for a broadcast).
-        let app3 = app2.clone();
+        // A failed or paused job keeps its partial files to resume.
+        let app3 = app.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(if is_live { 6 * 3600 } else { 600 })).await;
             app3.videos.0.lock().unwrap().remove(&id);
-            let _ = tokio::fs::remove_dir_all(&tmp).await;
+            if ok {
+                let _ = tokio::fs::remove_dir_all(&tmp).await;
+            }
         });
     });
-    Json(serde_json::json!({"id": id, "url": url})).into_response()
 }
 
 /// Codecs every browser plays (AV1, VP9, H.264); H.265/HEVC only as a last resort.
@@ -354,6 +365,14 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, max_kbps: Op
     }
     let codecs = mse_codecs(&formats);
     job.set(|s| s.codecs = codecs.clone());
+    {
+        let site = info["extractor_key"].as_str().unwrap_or("Video");
+        let site = match site.to_lowercase().as_str() {
+            "youtube" => "YouTube", "tiktok" => "TikTok", s if s.starts_with("twitch") => "Twitch", _ => site,
+        };
+        let q = info["height"].as_u64().map(|h| format!(" · {h}p{}", num(&info["fps"]).filter(|f| *f > 30.5).map(|f| format!("{}", f.round() as u32)).unwrap_or_default())).unwrap_or_default();
+        app.db.fetch_info(id, &format!("{site}{q}"));
+    }
     let estimate: u64 = formats.iter().map(|f| f["filesize"].as_u64().or(f["filesize_approx"].as_u64()).unwrap_or(0)).sum();
     if estimate > room {
         bail!("The video is larger than the remaining download quota.");
@@ -416,7 +435,7 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, max_kbps: Op
         let mut child = ytdlp()
             .arg("--load-info-json")
             .arg(&info_path)
-            .args(["--cookies-from-browser", &cookies, "-f", fid, "--no-part", "--newline", "--progress", "--quiet"])
+            .args(["--cookies-from-browser", &cookies, "-f", fid, "--newline", "--progress", "--quiet"])
             .args(["--max-filesize", &room.to_string()])
             .args(["--progress-template", "download:BT %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s"])
             .arg("-o")
@@ -453,23 +472,29 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, max_kbps: Op
             let p = progress.lock().unwrap()[i];
             p.1 > 0 && p.0 >= p.1
         };
+        // yt-dlp writes "<file>.part" and renames it when finished (same inode, so ffmpeg keeps reading).
+        let current = |p: &PathBuf| -> PathBuf {
+            let part = PathBuf::from(format!("{}.part", p.display()));
+            if part.exists() { part } else { p.clone() }
+        };
         for _ in 0..300 {
             let ready = parts.iter().enumerate().all(|(i, (p, has_video))| {
-                if *has_video { std::fs::metadata(p).map(|m| m.len() > 64 * 1024).unwrap_or(false) } else { audio_done(i) }
+                if *has_video { std::fs::metadata(current(p)).map(|m| m.len() > 64 * 1024).unwrap_or(false) } else { audio_done(i) || p.exists() }
             });
             if ready {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        if parts.iter().all(|(p, _)| p.exists()) {
+        if parts.iter().all(|(p, _)| current(p).exists()) {
             let mut c = Command::new("ffmpeg");
             c.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
             for (i, (p, has_video)) in parts.iter().enumerate() {
-                if *has_video || !audio_done(i) {
+                let finished = p.exists() && !PathBuf::from(format!("{}.part", p.display())).exists();
+                if !finished && (*has_video || !audio_done(i)) {
                     c.args(["-follow", "1", "-rw_timeout", "6000000"]);
                 }
-                c.arg("-i").arg(format!("file:{}", p.display()));
+                c.arg("-i").arg(format!("file:{}", current(p).display()));
             }
             for i in 0..parts.len() {
                 c.args(["-map", &i.to_string()]);

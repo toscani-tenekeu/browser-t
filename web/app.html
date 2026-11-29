@@ -65,23 +65,33 @@
 </div>
 <button id="handle" class="handle" title="Show toolbar" aria-label="Show toolbar"></button>
 
-<aside id="panel" class="panel" hidden>
-  <header><h2>Downloads on the server</h2><button id="close" aria-label="Close">×</button></header>
-  <p class="muted small">Files saved by Chrome or fetched here stay on the server. Download them to this device when you want. <span id="disk"></span></p>
-  <form id="fetch">
-    <input id="url" type="url" placeholder="Paste a direct file link to fetch at server speed" required>
-    <button type="submit">Fetch</button>
+<aside id="panel" class="panel dpanel" hidden aria-label="Downloads">
+  <header class="dhead">
+    <h2>Downloads</h2>
+    <button id="close" class="ibtn" aria-label="Close" title="Close (Esc)"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button>
+  </header>
+  <div class="dstore" title="Space used by downloads, the quota, and free space on the server disk">
+    <div class="dstore-row"><span id="dused">–</span><span id="dfree">–</span></div>
+    <div class="dbar"><i id="dbarfill"></i></div>
+  </div>
+  <form id="dadd" class="dadd">
+    <input id="dinput" type="text" placeholder="Paste a link, a magnet link or a .torrent address" autocomplete="off" spellcheck="false" aria-label="Link to download">
+    <button type="submit" id="dgo" disabled>Download</button>
   </form>
-  <p id="ferr" class="err small"></p>
-  <h3 class="psec">Torrent <span class="muted small">· video files only</span></h3>
-  <form id="tform" class="tform">
-    <input id="tlink" type="text" placeholder="Magnet link or .torrent address" autocomplete="off">
-    <button type="submit">Download</button>
-  </form>
-  <label class="tpick">or choose a .torrent file<input id="tfile" type="file" accept=".torrent,application/x-bittorrent"></label>
-  <p id="terr" class="err small"></p>
-  <ul id="jobs" class="list"></ul>
-  <ul id="files" class="list"></ul>
+  <div class="dhint">
+    <span id="dkind">Everything downloads to the server at its full speed.</span>
+    <label class="dupl" title="Upload a .torrent file">Upload .torrent<input id="tfile" type="file" accept=".torrent,application/x-bittorrent"></label>
+  </div>
+  <p id="derr" class="err small" role="alert"></p>
+  <nav class="dtabs" role="tablist">
+    <button role="tab" data-tab="active" class="on">In progress<span id="nact" class="dcount"></span></button>
+    <button role="tab" data-tab="files">Files<span id="nfiles" class="dcount"></span></button>
+    <span class="grow"></span>
+    <input id="dfilter" type="search" placeholder="Filter files" hidden aria-label="Filter files">
+    <select id="dsort" hidden aria-label="Sort files"><option value="new">Newest</option><option value="size">Largest</option><option value="name">Name</option></select>
+  </nav>
+  <ul id="jobs" class="dlist"></ul>
+  <ul id="files" class="dlist" hidden></ul>
 </aside>
 <div id="player" class="watch" hidden>
   <header class="whead">

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 
 const VIDEO_EXT: &[&str] = &["mp4", "mkv", "webm", "m4v", "mov", "avi"];
 
@@ -56,26 +56,35 @@ pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<Torre
         return bad("The server is low on disk space. Delete some videos first.");
     }
     let label = link.clone().unwrap_or_else(|| "Uploaded .torrent".into());
-    let id = match app.db.fetch_add(&label.chars().take(500).collect::<String>()) {
+    let id = match app.db.fetch_add(&label.chars().take(500).collect::<String>(), "torrent") {
         Ok(id) => id,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    spawn(app, id, link, file);
+    Json(serde_json::json!({"id": id})).into_response()
+}
+
+/// Resume a paused or failed torrent: aria2 continues from its control files.
+pub fn resume(app: Arc<App>, id: i64) {
+    spawn(app, id, None, None);
+}
+
+fn spawn(app: Arc<App>, id: i64, link: Option<String>, file: Option<Vec<u8>>) {
     let token = CancellationToken::new();
     app.fetches.insert(id, token.clone());
-    let app2 = app.clone();
     tokio::spawn(async move {
-        let tmp = app2.cfg.downloads().join(".torrents").join(id.to_string());
-        match run(&app2, id, link, file, &tmp, token).await {
-            Ok(n) => app2.db.fetch_finish(id, "done", Some(&format!("{n} video file(s) saved"))),
-            Err(e) => {
-                warn!("torrent {id}: {e:#}");
-                app2.db.fetch_finish(id, "failed", Some(&e.to_string()));
-            }
+        let tmp = app.cfg.downloads().join(".torrents").join(id.to_string());
+        let r = run(&app, id, link, file, &tmp, token).await;
+        let ok = r.is_ok();
+        let r = r.map(|names| {
+            app.db.fetch_set(id, "files", &serde_json::to_string(&names).unwrap_or_default());
+            Some(format!("{} video file{} saved", names.len(), if names.len() == 1 { "" } else { "s" }))
+        });
+        files::job_ended(&app, id, r).await;
+        if ok {
+            let _ = tokio::fs::remove_dir_all(&tmp).await;
         }
-        let _ = tokio::fs::remove_dir_all(&tmp).await;
-        app2.fetches.remove(id);
     });
-    Json(serde_json::json!({"id": id})).into_response()
 }
 
 struct Entry {
@@ -107,13 +116,14 @@ fn ext_of(p: &str) -> String {
     Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase()
 }
 
-async fn run(app: &App, id: i64, link: Option<String>, file: Option<Vec<u8>>, tmp: &Path, token: CancellationToken) -> Result<usize> {
+async fn run(app: &App, id: i64, link: Option<String>, file: Option<Vec<u8>>, tmp: &Path, token: CancellationToken) -> Result<Vec<String>> {
     tokio::fs::create_dir_all(tmp).await?;
     app.db.fetch_update(id, "Reading the torrent…", None, 0);
 
-    // 1. Get the .torrent file.
+    // 1. Get the .torrent file (already there when resuming).
     let torrent = tmp.join("meta.torrent");
     match (link.as_deref(), file) {
+        _ if torrent.exists() => {}
         (_, Some(b)) => tokio::fs::write(&torrent, b).await?,
         (Some(l), None) if l.starts_with("magnet:?") => {
             app.db.fetch_update(id, "Finding peers for this magnet link…", None, 0);
@@ -175,8 +185,11 @@ async fn run(app: &App, id: i64, link: Option<String>, file: Option<Vec<u8>>, tm
     if total > room {
         bail!("The videos are {:.1} GB, more than the {:.1} GB left in the download quota.", total as f64 / 1e9, room as f64 / 1e9);
     }
-    if total + app.cfg.min_free_bytes / 2 > files::free_bytes(&dir) {
-        bail!("Not enough free disk space on the server for {:.1} GB.", total as f64 / 1e9);
+    // When resuming, what is already on disk doesn't need space again.
+    let have = disk_usage(&tmp.join("data"));
+    let need = total.saturating_sub(have);
+    if need + app.cfg.min_free_bytes / 2 > files::free_bytes(&dir) {
+        bail!("Not enough free disk space on the server: {:.1} GB more is needed.", need as f64 / 1e9);
     }
     app.db.fetch_update(id, &name, Some(total as i64), 0);
     info!("torrent {id}: {name}, {} video file(s), {total} bytes", videos.len());
@@ -189,6 +202,8 @@ async fn run(app: &App, id: i64, link: Option<String>, file: Option<Vec<u8>>, tm
         .arg(format!("--select-file={select}"))
         .args([
             "--seed-time=0",
+            "--continue=true",
+            "--auto-save-interval=5",
             "--bt-remove-unselected-file=true",
             "--file-allocation=none",
             "--stream-piece-selector=inorder",
@@ -212,7 +227,16 @@ async fn run(app: &App, id: i64, link: Option<String>, file: Option<Vec<u8>>, tm
     loop {
         let n = tokio::select! {
             r = stdout.read(&mut buf) => r?,
-            _ = token.cancelled() => { let _ = child.kill().await; bail!("cancelled") }
+            _ = token.cancelled() => {
+                // Let aria2 save its progress file so a resume continues where it stopped.
+                if let Some(pid) = child.id() {
+                    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                }
+                if tokio::time::timeout(Duration::from_secs(10), child.wait()).await.is_err() {
+                    let _ = child.kill().await;
+                }
+                bail!("cancelled")
+            }
         };
         if n == 0 {
             break;
@@ -229,7 +253,9 @@ async fn run(app: &App, id: i64, link: Option<String>, file: Option<Vec<u8>>, tm
                     let peers = r.split("CN:").nth(1).map(|x| x.split_whitespace().next().unwrap_or("")).unwrap_or("0");
                     if last.elapsed() > Duration::from_millis(800) {
                         last = Instant::now();
-                        app.db.fetch_update(id, &format!("{name} · {speed}/s · {peers} peers"), Some(total as i64), done);
+                        let _ = speed;
+                        app.db.fetch_update(id, &name, Some(total as i64), done);
+                        app.db.fetch_info(id, &format!("{peers} peers · {} video file{}", videos.len(), if videos.len() > 1 { "s" } else { "" }));
                     }
                 }
                 text = text[start + end..].to_string();
@@ -245,8 +271,9 @@ async fn run(app: &App, id: i64, link: Option<String>, file: Option<Vec<u8>>, tm
     }
 
     // 4. Move the videos into the library, as MP4 when that is a quick copy.
-    app.db.fetch_update(id, &format!("{name} · preparing for playback"), Some(total as i64), total as i64);
-    let mut saved = 0;
+    app.db.fetch_update(id, &name, Some(total as i64), total as i64);
+    app.db.fetch_info(id, "Preparing for playback…");
+    let mut saved = Vec::new();
     for e in &videos {
         let src = data.join(&e.path);
         if !src.exists() {
@@ -259,7 +286,7 @@ async fn run(app: &App, id: i64, link: Option<String>, file: Option<Vec<u8>>, tm
             let keep = unique(&dir, &files::sanitize(Path::new(&e.path).file_name().and_then(|s| s.to_str()).unwrap_or("video.mp4")));
             tokio::fs::rename(&src, dir.join(&keep)).await.or_else(|_| std::fs::copy(&src, dir.join(&keep)).map(|_| ()))?;
             keep
-        } else if remux(&src, &out_path).await.is_ok() {
+        } else if e.size + app.cfg.min_free_bytes / 2 < files::free_bytes(&dir) && remux(&src, &out_path).await.is_ok() {
             out_name
         } else {
             // Not convertible without re-encoding: keep the original file for download.
@@ -268,10 +295,25 @@ async fn run(app: &App, id: i64, link: Option<String>, file: Option<Vec<u8>>, tm
             keep
         };
         write_meta(app, &final_name, &base).await;
-        saved += 1;
+        saved.push(final_name);
     }
-    info!("torrent {id}: saved {saved} video file(s)");
+    app.db.fetch_info(id, "Ready to watch");
+    info!("torrent {id}: saved {} video file(s)", saved.len());
     Ok(saved)
+}
+
+/// Bytes really used on disk under `dir` (aria2 writes sparse files).
+fn disk_usage(dir: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let mut total = 0;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                total += if m.is_dir() { disk_usage(&e.path()) } else { m.blocks() * 512 };
+            }
+        }
+    }
+    total
 }
 
 fn unique(dir: &Path, name: &str) -> String {

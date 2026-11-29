@@ -456,61 +456,226 @@ function showNet(m) {
 })();
 
 // ---------- downloads panel ----------
-const fmt = (n) => { if (n == null) return "?"; const u = ["B", "KB", "MB", "GB"]; let i = 0; while (n >= 1024 && i < 3) { n /= 1024; i++; } return `${n.toFixed(i ? 1 : 0)} ${u[i]}`; };
+const fmt = (n) => { if (n == null) return "?"; const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return `${n.toFixed(i >= 2 ? 1 : 0)} ${u[i]}`; };
 const MEDIA = /\.(mp4|webm|mkv|mov|m4v|mp3|m4a|ogg|opus|wav|flac)$/i;
-let panelTimer = 0;
+let panelTimer = 0, dtab = "active", lastFiles = null, lastJobs = [];
+const speeds = new Map(); // job key -> { done, t, bps }
 function el(tag, attrs, ...kids) {
   const n = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) if (k === "class") n.className = v; else if (k.startsWith("on")) n[k] = v; else n.setAttribute(k, v);
-  for (const c of kids) n.append(c);
+  for (const c of kids) if (c != null) n.append(c);
   return n;
 }
+const svg = (d, w = 18) => { const t = document.createElement("template"); t.innerHTML = `<svg viewBox="0 0 16 16" width="${w}" height="${w}" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`; return t.content.firstChild; };
+const ICON = {
+  video: '<rect x="1.5" y="3.5" width="13" height="9" rx="2"/><path d="M6.8 6.2v3.6L10 8z" fill="currentColor" stroke="none"/>',
+  torrent: '<path d="M4 2.5v6a4 4 0 0 0 8 0v-6M4 5.5h2.5M9.5 5.5H12"/>',
+  file: '<path d="M4 1.8h5l3 3v9.4H4z"/><path d="M9 1.8v3h3"/>',
+  chrome: '<circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c1.8 1.8 1.8 10.2 0 12M8 2c-1.8 1.8-1.8 10.2 0 12"/>',
+  play: '<path d="M5 3.5v9l7-4.5z" fill="currentColor" stroke="none"/>',
+  save: '<path d="M8 2.5v7.5M4.8 7 8 10.2 11.2 7M3 13h10"/>',
+  del: '<path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"/>',
+  x: '<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>',
+  retry: '<path d="M12.5 7.5A4.5 4.5 0 1 1 11 4.2M12.5 2.5v3h-3"/>',
+  pause: '<path d="M5.5 3.5v9M10.5 3.5v9"/>',
+  resume: '<path d="M5 3.5v9l7-4.5z" fill="currentColor" stroke="none"/>',
+};
+const iconBox = (kind, thumbName) => {
+  const box = el("div", { class: "dico " + kind }, svg(ICON[kind] || ICON.file, 20));
+  if (thumbName) {
+    const img = el("img", { alt: "", src: `/api/thumb/${encodeURIComponent(thumbName)}` });
+    img.style.display = "none";
+    img.onload = () => { box.replaceChildren(img); img.style.display = ""; };
+    img.onerror = () => img.remove();
+    box.append(img);
+  }
+  return box;
+};
+const act = (icon, title, onclick, cls = "") => el("button", { title, "aria-label": title, class: cls, onclick }, svg(ICON[icon], 16));
+const fmtEta = (s) => { if (!isFinite(s) || s <= 0) return ""; s = Math.round(s); if (s < 60) return `${s} s left`; if (s < 3600) return `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s left`; return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min left`; };
+function speedOf(key, done) {
+  const now = performance.now(), p = speeds.get(key);
+  if (!p) { speeds.set(key, { done, t: now, bps: 0 }); return 0; }
+  const dt = (now - p.t) / 1000;
+  if (dt >= 0.8) {
+    const inst = Math.max(0, (done - p.done) / dt);
+    p.bps = p.bps ? p.bps * 0.6 + inst * 0.4 : inst;
+    p.done = done; p.t = now;
+  }
+  return p.bps;
+}
+
+// What the pasted text is: a torrent, a video page, or a plain file.
+const VIDEO_SITES = /(^|\.)(youtube\.com|youtu\.be|twitch\.tv|tiktok\.com|dailymotion\.com|vimeo\.com|x\.com|twitter\.com|instagram\.com|facebook\.com|fb\.watch|reddit\.com|soundcloud\.com|bilibili\.com|rumble\.com|kick\.com)$/i;
+function classify(t) {
+  t = t.trim();
+  if (/^magnet:\?/i.test(t)) return "torrent";
+  let u; try { u = new URL(t); } catch { return null; }
+  if (!/^https?:$/.test(u.protocol)) return null;
+  if (/\.torrent$/i.test(u.pathname)) return "torrent";
+  if (VIDEO_SITES.test(u.hostname)) return "video";
+  return "file";
+}
+const KIND_TEXT = {
+  torrent: ["Download torrent", "Torrent: only the video files are downloaded, then added to your videos."],
+  video: ["Save video", "Video page: the server saves the video in the best quality, ready to watch."],
+  file: ["Download file", "Direct file: the server downloads it at its full speed."],
+};
+$("dinput").addEventListener("input", () => {
+  const k = classify($("dinput").value);
+  $("derr").textContent = "";
+  $("dgo").disabled = !k;
+  $("dgo").textContent = k ? KIND_TEXT[k][0] : "Download";
+  $("dkind").textContent = k ? KIND_TEXT[k][1] : ($("dinput").value.trim() ? "That doesn't look like a link." : "Everything downloads to the server at its full speed.");
+});
+async function postJson(url, body) {
+  const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
+  if (!r) return { error: "The server could not be reached." };
+  const j = await r.json().catch(() => ({}));
+  return r.ok ? j : { error: j.error || "It could not be started." };
+}
+async function startDownload(kind, link) {
+  $("derr").textContent = "";
+  $("dgo").disabled = true;
+  const res = kind === "torrent" ? await postJson("/api/torrent", { link })
+    : kind === "video" ? await postJson("/api/video", { source: "url", url: link, height: hdQuality || 1080 })
+    : await postJson("/api/fetch", { url: link });
+  if (res.error) { $("derr").textContent = res.error; $("dgo").disabled = false; return; }
+  $("dinput").value = "";
+  $("dinput").dispatchEvent(new Event("input"));
+  setTab("active");
+  refreshPanel();
+}
+$("dadd").onsubmit = (e) => { e.preventDefault(); const k = classify($("dinput").value); if (k) startDownload(k, $("dinput").value.trim()); };
+$("tfile").onchange = () => {
+  const f = $("tfile").files[0];
+  if (!f) return;
+  if (f.size > 8 << 20) { $("derr").textContent = "That file is too large to be a .torrent file."; return; }
+  const rd = new FileReader();
+  rd.onload = async () => {
+    $("tfile").value = "";
+    const res = await postJson("/api/torrent", { file: String(rd.result) });
+    if (res.error) { $("derr").textContent = res.error; return; }
+    setTab("active"); refreshPanel();
+  };
+  rd.readAsDataURL(f);
+};
+
+function setTab(t) {
+  dtab = t;
+  document.querySelectorAll(".dtabs [data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
+  $("jobs").hidden = t !== "active";
+  $("files").hidden = t !== "files";
+  $("dfilter").hidden = $("dsort").hidden = t !== "files";
+  render();
+}
+document.querySelectorAll(".dtabs [data-tab]").forEach((b) => { b.onclick = () => setTab(b.dataset.tab); });
+$("dfilter").oninput = render;
+$("dsort").onchange = render;
+
 async function refreshPanel() {
   const [f, j] = await Promise.all([fetch("/api/files").then((r) => r.json()), fetch("/api/fetches").then((r) => r.json())]).catch(() => [null, null]);
   if (!f) return;
-  $("disk").textContent = `Using ${fmt(f.used)} of ${fmt(f.quota)}. Server free space: ${fmt(f.free)}. Files are removed after ${f.keep_days} days.`;
-  const jobs = $("jobs"); jobs.replaceChildren();
-  for (const x of j.filter((x) => x.status !== "done").slice(0, 8)) {
-    const pct = x.size ? Math.min(100, (x.done / x.size) * 100) : 0;
-    const row = el("div", { class: "row" }, `${x.status === "running" ? "Fetching" : "Failed"} · ${fmt(x.done)}${x.size ? " of " + fmt(x.size) : ""}${x.error ? " · " + x.error : ""}`);
-    if (x.status === "running") row.append(el("button", { onclick: () => fetch(`/api/fetches/${x.id}`, { method: "DELETE" }) }, "Cancel"));
-    const li = el("li", {}, el("span", { class: "name" }, x.name || x.url), row);
-    if (x.status === "running") { const bar = el("div", { class: "prog" }, el("i")); bar.firstChild.style.width = pct + "%"; li.append(bar); }
-    jobs.append(li);
+  lastFiles = f; lastJobs = j || [];
+  const pct = f.quota ? Math.min(100, (f.used / f.quota) * 100) : 0;
+  $("dused").textContent = `${fmt(f.used)} of ${fmt(f.quota)} used`;
+  $("dfree").textContent = `${fmt(f.free)} free on the server · kept ${f.keep_days} days`;
+  const bar = $("dbarfill");
+  bar.style.width = pct + "%";
+  bar.className = pct > 90 ? "bad" : pct > 75 ? "warn" : "";
+  render();
+}
+
+const api = (method, url) => fetch(url, { method }).then(async (r) => { if (!r.ok) { const j = await r.json().catch(() => ({})); $("derr").textContent = j.error || "That didn't work."; } refreshPanel(); });
+function jobRow(x) {
+  const kind = x.kind || "file";
+  const running = x.status === "running", failed = x.status === "failed", paused = x.status === "paused", done = x.status === "done";
+  const name = x.name && !/^Getting video information|^Reading the torrent|^Finding peers/.test(x.name) ? x.name : (kind === "torrent" ? "Torrent" : x.url);
+  const stage = !running ? "" : /^Getting video information/.test(x.name) ? "Getting the video's details…" : /^Reading the torrent/.test(x.name) ? "Reading the torrent…" : /^Finding peers/.test(x.name) ? "Finding peers for this magnet link…" : "";
+  const kids = [el("div", { class: "dname", title: name }, name)];
+  const acts = el("div", { class: "dacts" });
+  const pct = x.size ? Math.min(100, (x.done / x.size) * 100) : 0;
+  const progress = () => { const p = el("div", { class: "dprog" + (x.size || !running ? "" : " indet") + (running ? "" : " still") }, el("i")); p.firstChild.style.width = pct + "%"; return p; };
+  const sizes = x.size ? `${Math.floor(pct)}% · ${fmt(x.done)} of ${fmt(x.size)}` : x.done ? fmt(x.done) : "";
+  const removeList = act("x", "Remove from the list (keeps the data on the server)", () => api("DELETE", `/api/fetches/${x.id}`));
+  const deleteDisk = (what) => act("del", what, () => { if (confirm(`${what}?`)) api("DELETE", `/api/fetches/${x.id}?files=1`); }, "danger");
+  if (running) {
+    const bps = x.size ? speedOf("j" + x.id, x.done) : 0;
+    const live = [stage || sizes, bps > 0 ? `${fmt(bps)}/s` : "", bps > 0 && x.size ? fmtEta((x.size - x.done) / bps) : ""].filter(Boolean).join(" · ");
+    kids.push(progress(), el("div", { class: "dsub" }, live), x.info ? el("div", { class: "dsub" }, x.info) : null);
+    if (!(x.info || "").includes("live")) acts.append(act("pause", "Pause (resume later)", () => api("POST", `/api/fetches/${x.id}/pause`)));
+    acts.append(act("x", "Cancel and delete what was downloaded", () => { if (confirm("Cancel this download and delete what was downloaded?")) api("DELETE", `/api/fetches/${x.id}?files=1`); }, "danger"));
+  } else if (paused || failed) {
+    if (x.size || x.done) kids.push(progress());
+    const why = paused ? "Paused" : (x.error === "cancelled" ? "Stopped" : x.error === "interrupted" ? "Interrupted (server restarted)" : (x.error || "Failed"));
+    kids.push(el("div", { class: "dsub" + (failed ? " bad" : "") }, [why, sizes].filter(Boolean).join(" · ")));
+    acts.append(act("resume", "Resume from where it stopped", () => api("POST", `/api/fetches/${x.id}/resume`)), removeList, deleteDisk("Delete the downloaded part from the server"));
+  } else if (done) {
+    const fileExists = lastFiles && lastFiles.files.some((f) => f.name === x.name);
+    kids.push(el("div", { class: "dsub ok" }, ["Done", x.size ? fmt(x.size) : "", kind === "torrent" ? x.error : x.info].filter(Boolean).join(" · ")));
+    if (fileExists && MEDIA.test(x.name)) acts.append(act("play", "Play", () => { $("panel").hidden = true; openWatch(); playFile(x.name); }));
+    acts.append(removeList, deleteDisk(kind === "torrent" ? "Delete the downloaded videos from the server" : "Delete the file from the server"));
   }
-  const files = $("files"); files.replaceChildren();
-  if (!f.files.length) files.append(el("li", { class: "empty" }, "No files yet. Anything Chrome downloads lands here."));
-  for (const x of f.files) {
-    const href = `/files/${encodeURIComponent(x.name)}`;
-    const row = el("div", { class: "row" }, x.partial ? `Downloading… ${fmt(x.size)}` : fmt(x.size));
-    if (!x.partial) {
-      row.append(el("a", { href, download: x.name }, "Save to this device"));
-      if (MEDIA.test(x.name)) row.append(el("button", { onclick: () => { $("panel").hidden = true; openWatch(); playFile(x.name); } }, "Play"));
-      row.append(el("button", { onclick: async () => { await fetch(`/api/files/${encodeURIComponent(x.name)}`, { method: "DELETE" }); refreshPanel(); } }, "Delete"));
+  const thumb = done && MEDIA.test(x.name || "") ? x.name : null;
+  return el("li", { class: "ditem" }, iconBox(kind, thumb), el("div", { class: "dmain" }, ...kids), acts);
+}
+
+function render() {
+  if (!lastFiles) return;
+  const recent = Date.now() / 1000 - 3600 * 6;
+  const jobs = lastJobs.filter((x) => x.status === "running" || x.created > recent);
+  // Downloads started inside Chrome are files still named *.crdownload.
+  const chromeParts = lastFiles.files.filter((f) => f.partial);
+  const files = lastFiles.files.filter((f) => !f.partial);
+  const running = jobs.filter((x) => x.status === "running").length + chromeParts.length;
+  $("nact").textContent = running ? String(running) : "";
+  $("nfiles").textContent = files.length ? String(files.length) : "";
+  if (dtab === "active") {
+    const ul = $("jobs");
+    ul.replaceChildren();
+    for (const f of chromeParts) {
+      const bps = speedOf("c" + f.name, f.size);
+      ul.append(el("li", { class: "ditem" }, iconBox("chrome"), el("div", { class: "dmain" },
+        el("div", { class: "dname", title: f.name }, f.name.replace(/\.crdownload$/, "").replace(/^Unconfirmed \d+$/, "Download from the browser")),
+        (() => { const p = el("div", { class: "dprog indet" }, el("i")); return p; })(),
+        el("div", { class: "dsub" }, ["Downloading in the browser", fmt(f.size), bps > 0 ? `${fmt(bps)}/s` : ""].filter(Boolean).join(" · "))), el("div", { class: "dacts" })));
     }
-    files.append(el("li", {}, el("span", { class: "name" }, x.name), row));
+    for (const x of jobs) ul.append(jobRow(x));
+    if (!ul.children.length) ul.append(el("li", { class: "dempty" }, "Nothing in progress.", el("br"), "Paste a link above, or download something in the browser: it lands here."));
+  } else {
+    const q = $("dfilter").value.trim().toLowerCase();
+    const sort = $("dsort").value;
+    const list = files.filter((f) => !q || f.name.toLowerCase().includes(q))
+      .sort((a, b) => sort === "size" ? b.size - a.size : sort === "name" ? a.name.localeCompare(b.name) : b.mtime - a.mtime);
+    const ul = $("files");
+    ul.replaceChildren();
+    for (const f of list) {
+      const href = `/files/${encodeURIComponent(f.name)}`;
+      const media = MEDIA.test(f.name);
+      const acts = el("div", { class: "dacts" });
+      if (media) acts.append(act("play", "Play", () => { $("panel").hidden = true; openWatch(); playFile(f.name); }));
+      const save = el("a", { href, download: f.name, title: "Save to this device", "aria-label": "Save to this device" }, svg(ICON.save, 16));
+      acts.append(save, act("del", "Delete from the server", async () => {
+        if (!confirm(`Delete "${f.name}" from the server?`)) return;
+        await fetch(`/api/files/${encodeURIComponent(f.name)}`, { method: "DELETE" });
+        refreshPanel();
+      }, "danger"));
+      const when = new Date(f.mtime * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      ul.append(el("li", { class: "ditem" }, iconBox(media ? "video" : "file", media ? f.name : null),
+        el("div", { class: "dmain" }, el("div", { class: "dname", title: f.name }, f.name), el("div", { class: "dsub" }, `${fmt(f.size)} · ${when}`)), acts));
+    }
+    if (!list.length) ul.append(el("li", { class: "dempty" }, q ? "No file matches this filter." : "No files yet."));
   }
 }
+
 $("dl").onclick = () => {
   const p = $("panel");
   p.hidden = !p.hidden;
   clearInterval(panelTimer);
-  if (!p.hidden) { refreshPanel(); panelTimer = setInterval(refreshPanel, 1500); }
+  if (!p.hidden) { refreshPanel(); panelTimer = setInterval(refreshPanel, 1000); setTimeout(() => $("dinput").focus(), 50); }
 };
 $("close").onclick = () => { $("panel").hidden = true; clearInterval(panelTimer); sink.focus(); };
-$("fetch").onsubmit = async (e) => {
-  e.preventDefault();
-  $("ferr").textContent = "";
-  const r = await fetch("/api/fetch", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: $("url").value }) });
-  if (!r.ok) { const j = await r.json().catch(() => ({})); $("ferr").textContent = j.error || "Could not start the fetch."; return; }
-  $("url").value = "";
-  refreshPanel();
-};
-
-showBar(); hideBarSoon();
-sink.focus();
-connect();
-
+$("panel").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); $("close").click(); } });
 // ---------- Watch in HD ----------
 // The server fetches the original video (yt-dlp) at its own speed. Playback starts from a live
 // stream while it downloads, then switches to the saved file, which can be seeked anywhere.
@@ -989,22 +1154,3 @@ async function showResults(q) {
 $("wsform").onsubmit = (e) => { e.preventDefault(); showResults($("wsearch").value.trim()); };
 $("wsearch").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); $("wsearch").value = ""; hideResults(); } });
 
-// ---------- torrents ----------
-async function startTorrent(body) {
-  $("terr").textContent = "";
-  const r = await fetch("/api/torrent", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
-  if (!r) { $("terr").textContent = "The server could not be reached."; return; }
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) { $("terr").textContent = j.error || "The torrent could not be started."; return; }
-  $("tlink").value = "";
-  refreshPanel();
-}
-$("tform").onsubmit = (e) => { e.preventDefault(); const link = $("tlink").value.trim(); if (link) startTorrent({ link }); };
-$("tfile").onchange = () => {
-  const f = $("tfile").files[0];
-  if (!f) return;
-  if (f.size > 8 << 20) { $("terr").textContent = "That file is too large to be a .torrent file."; return; }
-  const rd = new FileReader();
-  rd.onload = () => { startTorrent({ file: String(rd.result) }); $("tfile").value = ""; };
-  rd.readAsDataURL(f);
-};
