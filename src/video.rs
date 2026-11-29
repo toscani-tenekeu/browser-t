@@ -779,3 +779,70 @@ pub async fn thumb(_: Authed, State(app): State<Arc<App>>, Path(name): Path<Stri
         Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }
+
+#[derive(Deserialize)]
+pub struct SearchReq {
+    q: String,
+}
+
+/// Search YouTube (title, channel, duration, views). Thumbnails come through `/api/rthumb`.
+pub async fn search(_: Authed, State(_app): State<Arc<App>>, axum::extract::Query(req): axum::extract::Query<SearchReq>) -> Response {
+    let q = req.q.trim().chars().take(200).collect::<String>();
+    if q.is_empty() {
+        return Json(serde_json::json!([])).into_response();
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(25),
+        ytdlp().args(["--flat-playlist", "-J", "--"]).arg(format!("ytsearch16:{q}")).stdin(Stdio::null()).kill_on_drop(true).output(),
+    )
+    .await;
+    let Ok(Ok(out)) = out else { return bad("YouTube search took too long. Try again.") };
+    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else { return bad("YouTube search failed. Try again.") };
+    let items: Vec<Value> = v["entries"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|e| e["live_status"].as_str() != Some("is_upcoming"))
+                .map(|e| {
+                    let thumb = e["thumbnails"].as_array().and_then(|t| {
+                        t.iter().filter(|x| x["width"].as_u64().unwrap_or(0) <= 720).last().or(t.last()).and_then(|x| x["url"].as_str())
+                    });
+                    serde_json::json!({
+                        "url": e["url"].as_str().map(String::from).or_else(|| e["id"].as_str().map(|id| format!("https://www.youtube.com/watch?v={id}"))),
+                        "title": e["title"],
+                        "channel": e["channel"].as_str().or(e["uploader"].as_str()),
+                        "duration": e["duration"],
+                        "views": e["view_count"],
+                        "live": e["live_status"].as_str() == Some("is_live"),
+                        "thumb": thumb,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(items).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct RthumbReq {
+    u: String,
+}
+
+/// Thumbnails of search results, fetched by the server (the page only loads images from itself).
+/// Only YouTube's image hosts are allowed, so this can't be used as an open proxy.
+pub async fn rthumb(_: Authed, State(app): State<Arc<App>>, axum::extract::Query(req): axum::extract::Query<RthumbReq>) -> Response {
+    let Ok(u) = reqwest::Url::parse(&req.u) else { return StatusCode::BAD_REQUEST.into_response() };
+    let host = u.host_str().unwrap_or("");
+    if u.scheme() != "https" || !(host == "i.ytimg.com" || host.ends_with(".ytimg.com")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Ok(r) = app.http.get(u).timeout(Duration::from_secs(10)).send().await else { return StatusCode::BAD_GATEWAY.into_response() };
+    let ct = r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").to_string();
+    if !ct.starts_with("image/") {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    match r.bytes().await {
+        Ok(b) if b.len() < 2 << 20 => ([(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, "private, max-age=86400".into())], b).into_response(),
+        _ => StatusCode::BAD_GATEWAY.into_response(),
+    }
+}

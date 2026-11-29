@@ -414,8 +414,8 @@ function showNet(m) {
   $("mtx").textContent = size(m.mtx);
   const d = new Date(m.since * 1000);
   const label = d.getUTCDate() === 1 ? MONTHS[d.getUTCMonth()] : `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}+`;
-  $("mlabel").textContent = `Server · ${label}`;
-  $("month").title = `Server data used since ${d.toUTCString().slice(5, 16)} UTC (download / upload)`;
+  $("mlabel").textContent = label;
+  $("month").title = `Server data used since ${d.toUTCString().slice(5, 16)} UTC: ${size(m.mrx)} down, ${size(m.mtx)} up, ${size(m.mrx + m.mtx)} in total`;
 }
 (() => {
   const meter = $("meter"), btn = $("meterbtn");
@@ -533,7 +533,13 @@ $("hd").onclick = () => {
 };
 $("hdtab").onclick = () => { $("hdmenu").hidden = true; startJob("tab"); };
 $("hdclip").onclick = () => { $("hdmenu").hidden = true; startJob("clipboard"); };
-$("hdlib").onclick = () => { $("hdmenu").hidden = true; openWatch(); if (library[0]) playFile(library[0].name); else showWait("Videos you watch in HD appear here.", "Open a video in the browser, then choose Watch in HD.", null, false); };
+$("hdlib").onclick = async () => {
+  $("hdmenu").hidden = true;
+  openWatch();
+  await loadLibrary();
+  if (!current && !job) showResults("");
+  $("wsearch").focus();
+};
 
 const fmtTime = (t) => { if (!isFinite(t)) return ""; t = Math.round(t); const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60; return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0"); };
 const fmtCount = (n) => n >= 1e9 ? (n / 1e9).toFixed(1) + "B" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e4 ? 0 : 1) + "K" : String(n);
@@ -925,3 +931,80 @@ document.addEventListener("keydown", (e) => {
   if (handled) e.preventDefault();
 }, true);
 pvideo.addEventListener("dblclick", () => { if (document.fullscreenElement) document.exitFullscreen(); else pvideo.requestFullscreen().catch(() => {}); });
+
+// ---------- menus: close when clicking elsewhere ----------
+document.addEventListener("pointerdown", (e) => {
+  for (const [menu, btn] of [["menu", "more"], ["hdmenu", "hd"]]) {
+    const m = $(menu);
+    if (!m.hidden && !m.contains(e.target) && !$(btn).contains(e.target)) m.hidden = true;
+  }
+}, true);
+
+// ---------- search: your videos + YouTube ----------
+function card(thumbSrc, dur, title, sub, live, onclick) {
+  const th = el("div", { class: "wthumb" });
+  if (thumbSrc) { const img = el("img", { alt: "", loading: "lazy", src: thumbSrc }); img.onerror = () => img.remove(); th.append(img); }
+  else th.append(el("span", { class: "wnone" }, "No preview"));
+  if (live) th.append(el("span", { class: "wlive" }, "LIVE"));
+  else if (dur) th.append(el("span", { class: "wdur" }, fmtTime(dur)));
+  const c = el("div", { class: "wcard", title }, th, el("div", { class: "wct" }, title), el("div", { class: "wcs" }, sub));
+  c.onclick = onclick;
+  return c;
+}
+function hideResults() { $("wresults").hidden = true; $("wmain").hidden = false; }
+async function showResults(q) {
+  $("wmain").hidden = true;
+  $("wresults").hidden = false;
+  const loc = $("wrlocal"), yt = $("wryt");
+  loc.replaceChildren(); yt.replaceChildren();
+  const ql = q.toLowerCase();
+  const mine = library.filter((x) => !q || ((x.meta && x.meta.title) || x.name).toLowerCase().includes(ql) || ((x.meta && x.meta.uploader) || "").toLowerCase().includes(ql));
+  if (mine.length || !q) {
+    loc.append(el("h2", {}, q ? "On your server" : "Your videos"));
+    const g = el("div", { class: "wgrid" });
+    if (!mine.length) g.append(el("p", { class: "wmsg" }, "Nothing yet. Search YouTube above, or download a torrent from the Downloads panel."));
+    for (const x of mine) {
+      const m = x.meta || {};
+      g.append(card(m.thumb ? `/api/thumb/${enc(x.name)}` : "", m.duration, m.title || x.name, [m.uploader, siteName(m.site), ago(m.fetched_at || x.mtime)].filter(Boolean).join(" · "), false,
+        () => { hideResults(); clearTimeout(jobTimer); job = null; playFile(x.name); }));
+    }
+    loc.append(g);
+  }
+  if (!q) return;
+  yt.append(el("h2", {}, "YouTube"), el("p", { class: "wmsg" }, "Searching…"));
+  const r = await fetch(`/api/search?q=${enc(q)}`).catch(() => null);
+  const items = r && r.ok ? await r.json() : null;
+  yt.replaceChildren(el("h2", {}, "YouTube"));
+  if (!items) { yt.append(el("p", { class: "wmsg" }, "YouTube search failed. Try again.")); return; }
+  const g = el("div", { class: "wgrid" });
+  for (const it of items) {
+    if (!it.url) continue;
+    g.append(card(it.thumb ? `/api/rthumb?u=${enc(it.thumb)}` : "", it.duration, it.title || "Video",
+      [it.channel, it.views != null ? fmtCount(it.views) + " views" : ""].filter(Boolean).join(" · "), it.live,
+      () => { hideResults(); startJob("url", { url: it.url }); }));
+  }
+  if (!items.length) g.append(el("p", { class: "wmsg" }, "No results."));
+  yt.append(g);
+}
+$("wsform").onsubmit = (e) => { e.preventDefault(); showResults($("wsearch").value.trim()); };
+$("wsearch").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); $("wsearch").value = ""; hideResults(); } });
+
+// ---------- torrents ----------
+async function startTorrent(body) {
+  $("terr").textContent = "";
+  const r = await fetch("/api/torrent", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
+  if (!r) { $("terr").textContent = "The server could not be reached."; return; }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { $("terr").textContent = j.error || "The torrent could not be started."; return; }
+  $("tlink").value = "";
+  refreshPanel();
+}
+$("tform").onsubmit = (e) => { e.preventDefault(); const link = $("tlink").value.trim(); if (link) startTorrent({ link }); };
+$("tfile").onchange = () => {
+  const f = $("tfile").files[0];
+  if (!f) return;
+  if (f.size > 8 << 20) { $("terr").textContent = "That file is too large to be a .torrent file."; return; }
+  const rd = new FileReader();
+  rd.onload = () => { startTorrent({ file: String(rd.result) }); $("tfile").value = ""; };
+  rd.readAsDataURL(f);
+};
