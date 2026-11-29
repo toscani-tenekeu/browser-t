@@ -18,7 +18,7 @@ use tracing::{info, warn};
 #[serde(tag = "t")]
 enum In {
     #[serde(rename = "hello")]
-    Hello { fps: u32, kbps: u32 },
+    Hello { fps: u32, kbps: u32, #[serde(default)] profile: String },
     #[serde(rename = "answer")]
     Answer { sdp: String },
     #[serde(rename = "ice")]
@@ -88,9 +88,9 @@ async fn session(app: Arc<App>, socket: WebSocket) {
 
     // 1. hello with the wanted quality
     let hello = tokio::time::timeout(Duration::from_secs(10), rx.next()).await;
-    let (fps, kbps) = match hello {
+    let (fps, kbps, profile) = match hello {
         Ok(Some(Ok(Message::Text(t)))) => match serde_json::from_str::<In>(&t) {
-            Ok(In::Hello { fps, kbps }) => (fps, kbps),
+            Ok(In::Hello { fps, kbps, profile }) => (fps, kbps, profile),
             _ => return,
         },
         _ => return,
@@ -124,7 +124,7 @@ async fn session(app: Arc<App>, socket: WebSocket) {
             handle_input(&app2, m);
         }
     });
-    let stream = match Stream::start(&app.cfg, fps, kbps, out_tx, on_input) {
+    let stream = match Stream::start(&app.cfg, fps, kbps, &profile, out_tx, on_input) {
         Ok(s) => s,
         Err(e) => {
             warn!("stream: {e:#}");
@@ -132,7 +132,7 @@ async fn session(app: Arc<App>, socket: WebSocket) {
             return;
         }
     };
-    info!("viewer {id} connected ({fps} fps, {kbps} kbps)");
+    info!("viewer {id} connected ({w}x{h}, {fps} fps, up to {kbps} kbps, {})", if profile.is_empty() { "baseline" } else { profile.as_str() });
     let mut bus = stream.pipeline.bus().expect("bus").stream();
 
     loop {

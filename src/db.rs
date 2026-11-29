@@ -70,6 +70,11 @@ impl Db {
         (self.get_u32("width", 1600), self.get_u32("height", 900))
     }
 
+    /// Chrome's device scale factor (the viewer's devicePixelRatio), e.g. 1.25.
+    pub fn scale(&self) -> f64 {
+        self.get("scale").and_then(|v| v.parse::<f64>().ok()).filter(|v| (0.5..=3.0).contains(v)).unwrap_or(1.0)
+    }
+
     pub fn add_session(&self, token_hash: &str, ttl: i64) -> Result<()> {
         let n = now();
         let c = self.conn();

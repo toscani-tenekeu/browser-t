@@ -190,6 +190,7 @@ impl Desktop {
             warn!("could not write Chrome preferences: {e:#}");
         }
         let verbose = std::env::var("BT_DEBUG").is_ok();
+        let scale = self.db.scale();
         let child = Command::new(&self.cfg.chrome)
             .arg(format!("--user-data-dir={}", profile.display()))
             .args([
@@ -200,9 +201,9 @@ impl Desktop {
                 "--window-position=0,0",
                 &format!("--window-size={w},{h}"),
                 "--start-maximized",
-                "--force-device-scale-factor=1",
                 "--disable-features=DialMediaRouteProvider,MediaRouter",
             ])
+            .arg(format!("--force-device-scale-factor={scale}"))
             .env("DISPLAY", self.cfg.display_name())
             .env("XAUTHORITY", self.cfg.xauth())
             .env("PULSE_SERVER", format!("unix:{}", self.cfg.pulse_socket().display()))

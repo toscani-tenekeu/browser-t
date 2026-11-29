@@ -6,6 +6,7 @@ mod desktop;
 mod files;
 mod input;
 mod net;
+mod netmeter;
 mod stream;
 mod ws;
 
@@ -130,6 +131,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         fetches: files::Fetches::default(),
     });
     tokio::spawn(files::janitor(app.clone()));
+    netmeter::spawn(app.db.clone(), app.events.clone());
 
     let router = Router::new()
         .route("/", get(index))
@@ -223,8 +225,9 @@ async fn state(_: auth::Authed, State(app): State<Arc<App>>) -> Response {
     let (w, h) = app.db.screen();
     Json(serde_json::json!({
         "width": w, "height": h,
-        "fps": app.db.get_u32("fps", 30),
-        "kbps": app.db.get_u32("kbps", 4000),
+        "fps": app.db.get_u32("fps", 60),
+        "scale": app.db.scale(),
+        "kbps": app.db.get_u32("kbps", 10000),
         "ready": app.desktop.current().is_some(),
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -237,6 +240,7 @@ struct SettingsReq {
     height: Option<u32>,
     fps: Option<u32>,
     kbps: Option<u32>,
+    scale: Option<f64>,
 }
 
 async fn settings(_: auth::Authed, State(app): State<Arc<App>>, Json(s): Json<SettingsReq>) -> Response {
@@ -244,16 +248,27 @@ async fn settings(_: auth::Authed, State(app): State<Arc<App>>, Json(s): Json<Se
         let _ = app.db.set("fps", &f.clamp(10, 60).to_string());
     }
     if let Some(k) = s.kbps {
-        let _ = app.db.set("kbps", &k.clamp(300, 30_000).to_string());
+        let _ = app.db.set("kbps", &k.clamp(300, 40_000).to_string());
     }
+    let mut restart = false;
     if let (Some(w), Some(h)) = (s.width, s.height) {
         let w = (w.clamp(640, 3840) / 8) * 8;
         let h = (h.clamp(400, 2160) / 8) * 8;
         if (w, h) != app.db.screen() {
             let _ = app.db.set("width", &w.to_string());
             let _ = app.db.set("height", &h.to_string());
-            app.desktop.restart();
+            restart = true;
         }
+    }
+    if let Some(sc) = s.scale {
+        let sc = (sc.clamp(0.5, 3.0) * 100.0).round() / 100.0;
+        if (sc - app.db.scale()).abs() > 0.001 {
+            let _ = app.db.set("scale", &sc.to_string());
+            restart = true;
+        }
+    }
+    if restart {
+        app.desktop.restart();
     }
     StatusCode::NO_CONTENT.into_response()
 }
