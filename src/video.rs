@@ -587,9 +587,9 @@ pub async fn live(_: Authed, State(app): State<Arc<App>>, Path(id): Path<i64>) -
         let mut feeder = None;
         if src.twitch && which("streamlink") {
             let q = match src.height {
-                h if h >= 1080 => "1080p60,1080p,720p60,720p,best",
-                h if h >= 720 => "720p60,720p,480p,best",
-                _ => "480p,360p,worst",
+                h if h >= 1080 => "1080p60,1080p30,1080p,720p60,720p30,720p,best",
+                h if h >= 720 => "720p60,720p30,720p,480p30,480p,best",
+                _ => "480p30,480p,360p30,360p,worst",
             };
             let sl = Command::new("streamlink")
                 .args(["--twitch-disable-ads", "--twitch-low-latency", "--stdout", "--loglevel", "error"])
