@@ -4,9 +4,10 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-29
+
 ### Added
 - A "Stop video" button (bottom left) that shows only while a video plays in the stream.
-
 ## [0.4.1] - 2026-11-29
 
 ### Fixed
