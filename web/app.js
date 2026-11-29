@@ -768,6 +768,7 @@ function openWatch() {
 function closeWatch() {
   stopMse();
   detachAudio();
+  $("wq").hidden = true; $("wqmenu").hidden = true;
   savePos();
   clearTimeout(jobTimer);
   job = null;
@@ -1089,9 +1090,9 @@ async function stepDown() {
 }
 
 // Play a saved file. When `fromLive` is set, keep the position reached in the live stream.
-function playFile(name, meta, fromLive = false) {
-  const t = fromLive ? pvideo.currentTime : savedPos(name);
-  const wasPlaying = fromLive ? !pvideo.paused : true;
+function playFile(name, meta, fromLive = false, startAt = null) {
+  const t = startAt != null ? startAt : fromLive ? pvideo.currentTime : savedPos(name);
+  const wasPlaying = startAt != null || fromLive ? !pvideo.paused || startAt != null : true;
   savePos();
   current = name;
   const item = library.find((x) => x.name === name);
@@ -1105,6 +1106,7 @@ function playFile(name, meta, fromLive = false) {
   if (!fromLive) { $("wserver").textContent = "Saved on the server"; showWait("Loading…", "", null, true); }
   if (meta && meta.thumb) { $("wposter").src = `/api/thumb/${enc(name)}`; $("wposter").hidden = false; }
   setupSound(name, meta);
+  setupQuality(name, meta);
   gate.need = 0; gate.want = wasPlaying; gate.holding = false;
   stopMse();
   pvideo.autoplay = wasPlaying;
@@ -1353,6 +1355,59 @@ $("upbtn").onclick = async () => {
   checkUpdate();
 };
 $("more").addEventListener("click", () => { if (!$("menu").hidden) checkUpdate(); });
+
+// ---------- quality menu (like YouTube) ----------
+const LADDER = [2160, 1440, 1080, 720, 480, 360, 240, 144];
+const qName = (h) => (h >= 2160 ? "2160p" : h >= 1440 ? "1440p" : `${h}p`);
+let qSwitch = null;
+function setupQuality(name, meta) {
+  const btn = $("wq"), menu = $("wqmenu");
+  menu.hidden = true;
+  const h = (meta && meta.height) || 0;
+  btn.hidden = false;
+  btn.replaceChildren(document.createTextNode(h ? qName(h) : "Quality"), ...(h >= 2160 ? [el("span", { class: "wqbadge" }, "4K")] : []), document.createTextNode(" ▾"));
+  menu.replaceChildren(el("div", { class: "wqhead" }, "Quality"));
+  const online = meta && meta.webpage_url && meta.site !== "Torrent";
+  if (!online) {
+    menu.append(el("button", { class: "on", disabled: "" }, h ? `Original · ${qName(h)}` : "Original"),
+      el("div", { class: "wqnote" }, "Other resolutions need the video from its website. This file came from a torrent, and converting a 4K film live is too heavy for this server."));
+  } else {
+    const offered = (meta.heights && meta.heights.length ? meta.heights : LADDER).filter((x) => LADDER.includes(x) || x <= 2160);
+    const list = LADDER.filter((x) => offered.some((o) => Math.abs(o - x) <= x * 0.1) || !meta.heights || !meta.heights.length);
+    for (const x of list) {
+      const b = el("button", { class: Math.abs(x - h) <= x * 0.1 ? "on" : "" }, el("span", {}, qName(x), ...(x >= 2160 ? [el("span", { class: "wqbadge" }, "4K")] : x >= 1440 ? [el("span", { class: "wqbadge" }, "HD")] : [])));
+      b.onclick = () => { menu.hidden = true; if (!b.classList.contains("on")) switchQuality(name, meta, x); };
+      menu.append(b);
+    }
+  }
+  btn.onclick = (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; };
+}
+document.addEventListener("pointerdown", (e) => { if (!$("wqmenu").hidden && !$("wqmenu").contains(e.target) && e.target !== $("wq")) $("wqmenu").hidden = true; }, true);
+// Fetch the other resolution while the current one keeps playing, then switch at the same moment.
+async function switchQuality(name, meta, h) {
+  const token = {};
+  qSwitch = token;
+  $("wq").textContent = `${qName(h)} · loading…`;
+  note(`Getting ${qName(h)}… the video keeps playing meanwhile.`);
+  const r = await postJson("/api/video", { source: "url", url: meta.webpage_url, height: h });
+  if (r.error) { note(r.error); setupQuality(name, meta); return; }
+  for (;;) {
+    await new Promise((ok) => setTimeout(ok, 1000));
+    if (qSwitch !== token || current !== name) return;
+    const st = await fetch(`/api/video/${r.id}`).then((x) => x.json()).catch(() => null);
+    if (!st) continue;
+    if (st.size) $("wq").textContent = `${qName(h)} · ${Math.round((st.done / st.size) * 100)}%`;
+    if (st.status === "failed") { note(st.error || "That quality couldn't be loaded."); setupQuality(name, meta); return; }
+    if (st.status === "done" && st.file) {
+      const at = pvideo.currentTime;
+      localStorage.removeItem("bt-pos:" + name);
+      playFile(st.file, st.meta, false, at);
+      if (st.file !== name) fetch(`/api/files/${encodeURIComponent(name)}`, { method: "DELETE" }).then(loadLibrary);
+      note(`Now playing in ${qName(h)}`);
+      return;
+    }
+  }
+}
 
 // ---------- start ----------
 showBar(); hideBarSoon();

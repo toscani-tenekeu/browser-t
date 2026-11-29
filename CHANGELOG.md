@@ -4,6 +4,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+### Added
+- Quality menu on the watch page, from 144p to 4K, for videos from YouTube, Twitch, TikTok and similar sites. It switches without stopping playback.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added
