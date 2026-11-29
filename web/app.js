@@ -1388,8 +1388,8 @@ function setupQuality(name, meta) {
   menu.replaceChildren(el("div", { class: "wqhead" }, "Quality"));
   const online = meta && meta.webpage_url && meta.site !== "Torrent";
   if (!online) {
-    menu.append(el("button", { class: "on", disabled: "" }, h ? `Original · ${qName(h)}` : "Original"),
-      el("div", { class: "wqnote" }, "Other resolutions need the video from its website. This file came from a torrent, and converting a 4K film live is too heavy for this server."));
+    menu.append(el("button", { class: "on", disabled: "" }, el("span", {}, "Original"), el("span", { class: "wqres" }, h ? qName(h) : "")),
+      el("div", { class: "wqnote" }, "Only the original quality is available for this file."));
   } else {
     const offered = (meta.heights && meta.heights.length ? meta.heights : LADDER).filter((x) => LADDER.includes(x) || x <= 2160);
     const list = LADDER.filter((x) => offered.some((o) => Math.abs(o - x) <= x * 0.1) || !meta.heights || !meta.heights.length);
