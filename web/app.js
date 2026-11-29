@@ -1154,3 +1154,8 @@ async function showResults(q) {
 $("wsform").onsubmit = (e) => { e.preventDefault(); showResults($("wsearch").value.trim()); };
 $("wsearch").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); $("wsearch").value = ""; hideResults(); } });
 
+
+// ---------- start ----------
+showBar(); hideBarSoon();
+sink.focus();
+connect();
