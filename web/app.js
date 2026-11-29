@@ -9,6 +9,41 @@ let settings = { fps: 30, kbps: 4000, width: 1600, height: 900 };
 let retry = 0, stopped = false, remoteQueue = Promise.resolve();
 const pressed = new Map(); // KeyboardEvent.code -> keysym
 let pendingClip = null;
+let cap = 10000, target = 10000, sentKbps = 0; // adaptive bitrate (kbps)
+const fitOff = () => { try { return localStorage.getItem("bt-fit") === "off"; } catch { return false; } };
+
+// Best H.264 profile this browser decodes: High, then Main (both compress better than Baseline).
+const PROFILE = (() => {
+  try {
+    const c = RTCRtpReceiver.getCapabilities && RTCRtpReceiver.getCapabilities("video");
+    const has = (id) => !!c && c.codecs.some((x) => /h264/i.test(x.mimeType) && new RegExp("profile-level-id=" + id, "i").test(x.sdpFmtpLine || ""));
+    return has("6400") ? "high" : has("4d00") ? "main" : "";
+  } catch { return ""; }
+})();
+
+// The remote screen size that matches this window in real device pixels (capped for the server's CPU).
+function wanted() {
+  const dpr = window.devicePixelRatio || 1;
+  let k = 1;
+  const pw = window.innerWidth * dpr, ph = window.innerHeight * dpr;
+  const MAX = 2560 * 1440;
+  if (pw * ph > MAX) k = Math.sqrt(MAX / (pw * ph));
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const w = Math.floor(clamp(pw * k, 640, 3840) / 8) * 8;
+  const h = Math.floor(clamp(ph * k, 400, 2160) / 8) * 8;
+  return { width: w, height: h, scale: Math.round(dpr * k * 100) / 100 };
+}
+
+// Show the stream 1:1 in device pixels when it matches the window; otherwise fit it.
+function layout() {
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = W / dpr, cssH = H / dpr;
+  const exact = Math.abs(cssW - window.innerWidth) <= 8 && Math.abs(cssH - window.innerHeight) <= 8;
+  video.classList.toggle("exact", exact);
+  video.style.width = exact ? cssW + "px" : "";
+  video.style.height = exact ? cssH + "px" : "";
+}
+window.addEventListener("resize", layout);
 
 // ---------- connection ----------
 function show(text, button) {
@@ -22,7 +57,8 @@ async function loadState() {
   if (r.status === 401) { location.href = "/login"; throw new Error("signed out"); }
   settings = await r.json();
   $("q").value = String(settings.kbps);
-  if (!$("q").value) $("q").value = "4000";
+  if (!$("q").value) $("q").value = "10000";
+  cap = +$("q").value; target = Math.min(target, cap) || cap;
   $("fps").value = String(settings.fps);
   setResSelect(settings.width, settings.height);
 }
@@ -44,8 +80,17 @@ async function connect() {
   stopped = false;
   show("Connecting…");
   try { await loadState(); } catch { return later(); }
+  // First connection from this window: make the remote screen match it exactly.
+  if (!fitOff()) {
+    const want = wanted();
+    if (want.width !== settings.width || want.height !== settings.height || Math.abs(want.scale - (settings.scale || 1)) > 0.01) {
+      show("Matching your screen…");
+      await fetch("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(want) }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
   ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
-  ws.onopen = () => ws.send(JSON.stringify({ t: "hello", fps: settings.fps, kbps: settings.kbps }));
+  ws.onopen = () => { sentKbps = target; ws.send(JSON.stringify({ t: "hello", fps: settings.fps, kbps: target, profile: PROFILE })); };
   ws.onmessage = (e) => onMessage(JSON.parse(e.data));
   ws.onclose = () => { teardown(); if (!stopped) later(); };
 }
@@ -58,7 +103,7 @@ function later() {
 
 function teardown() {
   if (pc) { try { pc.close(); } catch {} }
-  pc = null; dc = null;
+  pc = null; dc = null; prev = null;
 }
 
 function newPeer(stun) {
@@ -87,7 +132,7 @@ function onMessage(m) {
   switch (m.t) {
     case "starting": show("Starting the browser…"); break;
     case "screen":
-      W = m.w; H = m.h; setResSelect(W, H);
+      W = m.w; H = m.h; setResSelect(W, H); layout();
       newPeer(m.stun);
       break;
     case "offer":
@@ -102,6 +147,7 @@ function onMessage(m) {
       remoteQueue = remoteQueue.then(() => pc.addIceCandidate({ candidate: m.cand, sdpMLineIndex: m.mline })).catch(() => {});
       break;
     case "cursor": setCursor(m); break;
+    case "net": showNet(m); break;
     case "clip": gotClip(m.text); break;
     case "restart": show("Restarting…"); break;
     case "kicked":
@@ -259,16 +305,29 @@ bar.addEventListener("mouseleave", hideBarSoon);
 async function saveSettings(body) {
   await fetch("/api/settings", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 }
-$("q").onchange = () => { const kbps = +$("q").value; settings.kbps = kbps; saveSettings({ kbps }); ws &&ws.readyState === 1 && ws.send(JSON.stringify({ t: "bitrate", kbps })); };
+$("q").onchange = () => { cap = target = +$("q").value; saveSettings({ kbps: cap }); setBitrate(cap); };
+function setBitrate(kbps) {
+  kbps = Math.round(kbps);
+  if (ws && ws.readyState === 1 && Math.abs(kbps - sentKbps) / Math.max(sentKbps, 1) > 0.06) {
+    ws.send(JSON.stringify({ t: "bitrate", kbps }));
+    sentKbps = kbps;
+  }
+}
 $("fps").onchange = async () => { await saveSettings({ fps: +$("fps").value }); ws && ws.close(); };
 $("res").onchange = async () => {
   let v = $("res").value, w, h;
+  let scale = 1;
   if (v === "fit") {
-    w = Math.floor(window.innerWidth / 8) * 8; h = Math.floor(window.innerHeight / 8) * 8;
-  } else { [w, h] = v.split("x").map(Number); }
-  if (w === W && h === H) return setResSelect(W, H);
+    try { localStorage.removeItem("bt-fit"); } catch {}
+    ({ width: w, height: h, scale } = wanted());
+  } else {
+    // A fixed size: stop matching the window automatically.
+    try { localStorage.setItem("bt-fit", "off"); } catch {}
+    [w, h] = v.split("x").map(Number);
+  }
+  if (w === W && h === H && Math.abs(scale - (settings.scale || 1)) < 0.01) return setResSelect(W, H);
   show("Changing screen size…");
-  await saveSettings({ width: w, height: h });
+  await saveSettings({ width: w, height: h, scale });
 };
 $("fs").onclick = async () => {
   if (document.fullscreenElement) { await document.exitFullscreen(); return; }
@@ -281,18 +340,101 @@ $("more").onclick = () => { $("menu").hidden = !$("menu").hidden; };
 $("restart").onclick = async () => { $("menu").hidden = true; await fetch("/api/browser/restart", { method: "POST" }); };
 $("logout").onclick = async () => { await fetch("/api/logout", { method: "POST" }); location.href = "/login"; };
 
-// round trip time
+// ---------- live stats + adaptive bitrate ----------
+let prev = null, calm = 0;
 setInterval(async () => {
   if (!pc) return;
   const stats = await pc.getStats().catch(() => null);
   if (!stats) return;
-  let rtt = null;
-  stats.forEach((s) => { if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded" && s.currentRoundTripTime != null) rtt = s.currentRoundTripTime * 1000; });
+  let rtt = null, v = null;
+  stats.forEach((s) => {
+    if (s.type === "candidate-pair" && s.nominated && s.state === "succeeded" && s.currentRoundTripTime != null) rtt = s.currentRoundTripTime * 1000;
+    if (s.type === "inbound-rtp" && s.kind === "video") v = s;
+  });
   const dot = $("stat").querySelector(".dot");
-  if (rtt == null) { $("rtt").textContent = "–"; dot.className = "dot"; return; }
-  $("rtt").textContent = `${Math.round(rtt)} ms`;
-  dot.className = "dot " + (rtt < 80 ? "ok" : rtt < 180 ? "warn" : "bad");
-}, 2000);
+  if (rtt == null) { $("rtt").textContent = "–"; dot.className = "dot"; $("yping").textContent = "–"; }
+  else { $("rtt").textContent = `${Math.round(rtt)} ms`; dot.className = "dot " + (rtt < 80 ? "ok" : rtt < 180 ? "warn" : "bad"); $("yping").textContent = `${Math.round(rtt)} ms`; }
+  if (!v) return;
+  const now = { t: v.timestamp, bytes: v.bytesReceived || 0, lost: v.packetsLost || 0, recv: v.packetsReceived || 0,
+    jbd: v.jitterBufferDelay || 0, jbn: v.jitterBufferEmittedCount || 0, frames: v.framesDecoded || 0, freezes: v.freezeCount || 0 };
+  if (prev && now.t > prev.t) {
+    const dt = (now.t - prev.t) / 1000;
+    const mbps = ((now.bytes - prev.bytes) * 8) / dt / 1e6;
+    const fps = (now.frames - prev.frames) / dt;
+    const dl = now.lost - prev.lost, dr = now.recv - prev.recv;
+    const loss = dl + dr > 0 ? dl / (dl + dr) : 0;
+    const jb = now.jbn > prev.jbn ? ((now.jbd - prev.jbd) / (now.jbn - prev.jbn)) * 1000 : 0;
+    const froze = now.freezes > prev.freezes;
+    $("live").textContent = `${Math.round(fps)} fps · ${mbps.toFixed(1)} Mbps`;
+    $("yrx").textContent = rate(mbps * 1e6);
+    // Back off quickly when the connection struggles, climb back slowly when it is calm.
+    if (loss > 0.02 || jb > 120 || froze) { target = Math.max(800, target * 0.7); calm = 0; }
+    else if (loss < 0.005 && jb < 60) { if (++calm >= 3) target = Math.min(cap, target * 1.12 + 250); }
+    else calm = 0;
+    setBitrate(target);
+  }
+  prev = now;
+}, 1000);
+
+// ---------- speed meter ----------
+function rate(bps) {
+  if (bps >= 1e9) return (bps / 1e9).toFixed(2) + " Gb/s";
+  if (bps >= 1e6) return (bps / 1e6).toFixed(bps >= 1e8 ? 0 : 1) + " Mb/s";
+  return Math.round(bps / 1e3) + " kb/s";
+}
+function size(b) {
+  if (b >= 1e12) return (b / 1e12).toFixed(2) + " TB";
+  if (b >= 1e9) return (b / 1e9).toFixed(b >= 1e11 ? 0 : 1) + " GB";
+  return Math.round(b / 1e6) + " MB";
+}
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function showNet(m) {
+  $("srx").textContent = rate(m.rx);
+  $("stx").textContent = rate(m.tx);
+  $("mrx").textContent = size(m.mrx);
+  $("mtx").textContent = size(m.mtx);
+  const d = new Date(m.since * 1000);
+  const label = d.getUTCDate() === 1 ? MONTHS[d.getUTCMonth()] : `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}+`;
+  $("mlabel").textContent = `Server ${label}`;
+  $("month").title = `Server data used since ${d.toUTCString().slice(5, 16)} UTC (download / upload)`;
+}
+(() => {
+  const meter = $("meter"), btn = $("meterbtn");
+  const store = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+  const load = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+  const place = (x, y) => {
+    const r = meter.getBoundingClientRect();
+    x = Math.max(0, Math.min(window.innerWidth - r.width, x));
+    y = Math.max(0, Math.min(window.innerHeight - r.height, y));
+    Object.assign(meter.style, { left: x + "px", top: y + "px", right: "auto", bottom: "auto" });
+    return [x, y];
+  };
+  const setShown = (on) => { meter.hidden = !on; btn.setAttribute("aria-pressed", String(on)); store("bt-meter", on ? "on" : "off"); };
+  setShown(load("bt-meter") !== "off");
+  const saved = JSON.parse(load("bt-meter-pos") || "null");
+  if (saved) requestAnimationFrame(() => place(saved[0] * window.innerWidth, saved[1] * window.innerHeight));
+  btn.onclick = () => setShown(meter.hidden);
+  let drag = null;
+  meter.addEventListener("pointerdown", (e) => {
+    e.preventDefault(); e.stopPropagation();
+    const r = meter.getBoundingClientRect();
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    meter.setPointerCapture(e.pointerId);
+    meter.classList.add("dragging");
+  });
+  meter.addEventListener("pointermove", (e) => { if (drag) place(e.clientX - drag.dx, e.clientY - drag.dy); });
+  const end = () => {
+    if (!drag) return;
+    drag = null;
+    meter.classList.remove("dragging");
+    const r = meter.getBoundingClientRect();
+    store("bt-meter-pos", JSON.stringify([r.left / window.innerWidth, r.top / window.innerHeight]));
+    sink.focus({ preventScroll: true });
+  };
+  meter.addEventListener("pointerup", end);
+  meter.addEventListener("pointercancel", end);
+  window.addEventListener("resize", () => { if (meter.style.left) { const r = meter.getBoundingClientRect(); place(r.left, r.top); } });
+})();
 
 // ---------- downloads panel ----------
 const fmt = (n) => { if (n == null) return "?"; const u = ["B", "KB", "MB", "GB"]; let i = 0; while (n >= 1024 && i < 3) { n /= 1024; i++; } return `${n.toFixed(i ? 1 : 0)} ${u[i]}`; };

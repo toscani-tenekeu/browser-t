@@ -17,9 +17,13 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn start(cfg: &Config, fps: u32, kbps: u32, out: UnboundedSender<String>, on_input: OnInput) -> Result<Self> {
+    /// `kbps` is the bitrate ceiling. The encoder targets constant visual quality (CRF), so still
+    /// pages use little bandwidth and stay sharp; motion is capped at `kbps`.
+    /// `profile` is the best H.264 profile the viewer decodes ("high" or "main"); anything else means Baseline.
+    pub fn start(cfg: &Config, fps: u32, kbps: u32, profile: &str, out: UnboundedSender<String>, on_input: OnInput) -> Result<Self> {
         let fps = fps.clamp(10, 60);
-        let kbps = kbps.clamp(300, 30_000);
+        let kbps = kbps.clamp(300, 40_000);
+        let profile = match profile { "high" => "high", "main" => "main", _ => "constrained-baseline" };
         let pulse = cfg.pulse_socket();
         let audio = if pulse.exists() {
             format!(
@@ -36,13 +40,16 @@ impl Stream {
             "webrtcbin name=webrtc bundle-policy=max-bundle \
              ximagesrc display-name={display} show-pointer=false use-damage=false remote=false \
              ! video/x-raw,framerate={fps}/1 ! queue max-size-buffers=1 leaky=downstream \
-             ! videoconvert n-threads=2 ! video/x-raw,format=I420 \
-             ! x264enc name=venc tune=zerolatency speed-preset=ultrafast bitrate={kbps} key-int-max={gop} vbv-buf-capacity=200 \
-             ! video/x-h264,profile=constrained-baseline \
+             ! videoconvert n-threads=3 ! video/x-raw,format=I420 \
+             ! x264enc name=venc tune=zerolatency speed-preset=superfast pass=qual quantizer={crf} bitrate={kbps} \
+                 vbv-buf-capacity=300 key-int-max={gop} intra-refresh=true \
+             ! video/x-h264,profile={profile} \
              ! rtph264pay config-interval=-1 aggregate-mode=zero-latency pt=102 \
              ! application/x-rtp,media=video,encoding-name=H264,payload=102,clock-rate=90000 ! webrtc. {audio}",
             display = cfg.display_name(),
-            gop = fps * 4,
+            // Intra refresh repaints the picture over one second instead of sending big keyframes.
+            gop = fps,
+            crf = 20,
         );
         let pipeline = gst::parse::launch(&desc)
             .context("build pipeline")?
@@ -57,6 +64,14 @@ impl Stream {
         ice.set_property("max-rtp-port", cfg.rtp_max);
         if let Some(stun) = &cfg.stun {
             webrtc.set_property("stun-server", stun.replace("stun:", "stun://"));
+        }
+        // Resend lost packets (NACK) instead of freezing until the next refresh.
+        for i in 0..1i32 { // video only; NACK on the audio m-line breaks Chrome
+            if let Some(t) = webrtc.emit_by_name::<Option<gst_webrtc::WebRTCRTPTransceiver>>("get-transceiver", &[&i]) {
+                if t.find_property("do-nack").is_some() {
+                    t.set_property("do-nack", true);
+                }
+            }
         }
 
         let weak = webrtc.downgrade();
@@ -125,7 +140,7 @@ impl Stream {
     }
 
     pub fn set_bitrate(&self, kbps: u32) {
-        self.venc.set_property("bitrate", kbps.clamp(300, 30_000));
+        self.venc.set_property("bitrate", kbps.clamp(300, 40_000));
     }
 }
 

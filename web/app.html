@@ -15,28 +15,36 @@
 <div id="overlay" class="overlay"><div class="msg"><span id="ovtext">Connecting…</span><button id="ovbtn" hidden>Reconnect</button></div></div>
 <button id="unmute" class="pill" hidden>Click anywhere for sound</button>
 
+<div id="meter" class="meter" title="Drag to move" aria-live="off">
+  <div class="mrow"><span class="mk">Server</span><span class="mv">↓ <span id="srx">–</span></span><span class="mv">↑ <span id="stx">–</span></span></div>
+  <div class="mrow"><span class="mk">You</span><span class="mv">↓ <span id="yrx">–</span></span><span class="mv" id="yping">–</span></div>
+</div>
+
 <div id="bar" class="bar">
   <span id="stat" class="stat" title="Round trip to the server"><i class="dot"></i><span id="rtt">–</span></span>
-  <label>Quality
+  <span class="live month" id="month" title="Server data used this month (download / upload)"><span id="mlabel">Month</span> ↓ <span id="mrx">–</span> ↑ <span id="mtx">–</span></span>
+  <span id="live" class="live" title="Frames per second and bandwidth you are receiving">–</span>
+  <label title="Highest bandwidth the stream may use. It lowers itself automatically when your connection struggles.">Quality
     <select id="q">
-      <option value="1500">Low · 1.5 Mbps</option>
-      <option value="3000">Medium · 3 Mbps</option>
-      <option value="4000">Standard · 4 Mbps</option>
-      <option value="6000">High · 6 Mbps</option>
-      <option value="10000">Very high · 10 Mbps</option>
+      <option value="3000">Data saver · up to 3 Mbps</option>
+      <option value="6000">Good · up to 6 Mbps</option>
+      <option value="10000">Sharp · up to 10 Mbps</option>
+      <option value="16000">Very sharp · up to 16 Mbps</option>
+      <option value="25000">Maximum · up to 25 Mbps</option>
     </select>
   </label>
   <label>FPS
     <select id="fps"><option>30</option><option>60</option></select>
   </label>
-  <label>Screen
+  <label title="Match the remote screen to this window, pixel for pixel. Chrome restarts and reopens your tabs.">Screen
     <select id="res">
-      <option value="fit">Fit this window</option>
+      <option value="fit">Match this window (sharpest)</option>
       <option value="1280x720">1280 × 720</option>
       <option value="1600x900">1600 × 900</option>
       <option value="1920x1080">1920 × 1080</option>
     </select>
   </label>
+  <button id="meterbtn" aria-pressed="true">Speed</button>
   <button id="dl">Downloads</button>
   <button id="fs">Full screen</button>
   <button id="more" aria-haspopup="true" aria-label="More">⋯</button>

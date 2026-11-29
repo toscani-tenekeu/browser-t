@@ -27,6 +27,9 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 /* app */
 .app { overflow: hidden; user-select: none; -webkit-user-select: none; }
 #screen { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: contain; background: #000; outline: none; touch-action: none; }
+/* When the remote screen matches this window, show it 1:1 so text is not resampled. */
+#screen.exact { inset: 0 auto auto 0; object-fit: fill; }
+.app { background: #000; }
 #sink { position: fixed; left: -1000px; top: 0; width: 10px; height: 10px; opacity: 0; }
 .overlay { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(8,9,12,.72); z-index: 20; }
 .overlay[hidden] { display: none; }
@@ -40,6 +43,19 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 .bar label { display: flex; gap: 6px; align-items: center; color: var(--muted); }
 .bar select { padding: 4px 6px; }
 .bar button { padding: 4px 10px; }
+/* floating speed meter */
+.meter { position: fixed; right: 14px; bottom: 14px; z-index: 11; display: grid; gap: 1px; padding: 5px 9px;
+  font: 400 11px/1.35 ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace; font-variant-numeric: tabular-nums;
+  color: rgba(235,238,245,.92); background: rgba(12,14,18,.55); border: 1px solid rgba(255,255,255,.08); border-radius: 8px;
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); cursor: grab; touch-action: none; user-select: none; }
+.meter[hidden] { display: none; }
+.meter.dragging { cursor: grabbing; background: rgba(12,14,18,.75); }
+.mrow { display: grid; grid-template-columns: 44px 84px 72px; align-items: baseline; white-space: nowrap; }
+.mk { color: rgba(170,178,195,.8); }
+.mv { color: inherit; }
+#meterbtn[aria-pressed="false"] { opacity: .65; }
+.month { min-width: 0; white-space: nowrap; padding-right: 10px; border-right: 1px solid var(--line); }
+.live { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 112px; }
 .stat { display: flex; align-items: center; gap: 6px; min-width: 64px; font-variant-numeric: tabular-nums; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
 .dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--bad); }
