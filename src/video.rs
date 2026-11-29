@@ -61,6 +61,8 @@ pub struct JobState {
     pub file: Option<String>,
     /// A live broadcast (Twitch, YouTube Live): played straight from the source, not saved.
     pub is_live: bool,
+    /// MSE codec string for the live stream, e.g. `avc1.4D401F,mp4a.40.2`.
+    pub codecs: Option<String>,
 }
 
 #[derive(Clone)]
@@ -72,6 +74,8 @@ struct LiveSrc {
     page: String,
     twitch: bool,
     height: u32,
+    /// Picture rate of the chosen format (Twitch names qualities like "720p30").
+    fps: u32,
 }
 
 #[derive(Default)]
@@ -132,6 +136,8 @@ pub struct VideoReq {
     url: Option<String>,
     /// Highest picture height: 480, 720, 1080 or 1440.
     height: Option<u32>,
+    /// "Auto" quality: the most the viewer's connection can carry, in kbit/s (video + audio).
+    max_kbps: Option<u32>,
 }
 
 pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<VideoReq>) -> Response {
@@ -166,7 +172,8 @@ pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<Video
     if room < 50 << 20 {
         return bad("The download quota is full. Delete some videos first.");
     }
-    let height = match req.height.unwrap_or(1080) {
+    let max_kbps = req.max_kbps.filter(|k| *k >= 200);
+    let height = match req.height.unwrap_or(if max_kbps.is_some() { 1440 } else { 1080 }) {
         h if h <= 480 => 480,
         h if h <= 720 => 720,
         h if h <= 1080 => 1080,
@@ -189,7 +196,7 @@ pub async fn start(_: Authed, State(app): State<Arc<App>>, Json(req): Json<Video
     let app2 = app.clone();
     let url2 = parsed.to_string();
     tokio::spawn(async move {
-        let r = run(&app2, &job, id, &url2, height, room, &tmp, token).await;
+        let r = run(&app2, &job, id, &url2, height, max_kbps, room, &tmp, token).await;
         match r {
             Ok(()) => app2.db.fetch_finish(id, "done", None),
             Err(e) => {
@@ -252,17 +259,28 @@ fn num(v: &Value) -> Option<f64> {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, room: u64, tmp: &FsPath, token: CancellationToken) -> Result<()> {
+async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, max_kbps: Option<u32>, room: u64, tmp: &FsPath, token: CancellationToken) -> Result<()> {
     tokio::fs::create_dir_all(tmp).await?;
     let cookies = format!("chrome:{}", app.cfg.profile().display());
     let sort = format!("res:{height},fps,proto,vcodec,ch:2,acodec:aac");
     app.db.fetch_update(id, "Getting video information…", None, 0);
-    info!("video {id}: {url} (up to {height}p)");
+    info!("video {id}: {url} (up to {height}p{})", max_kbps.map(|k| format!(", {k} kbps")).unwrap_or_default());
+    // With a bandwidth budget, keep only formats that fit it (video gets what audio leaves),
+    // falling back to the normal choice when a site doesn't tell bitrates.
+    let format = match max_kbps {
+        Some(k) => {
+            let v = k.saturating_sub(160).max(150);
+            format!(
+                "bv*[vcodec~='^(av01|vp0?9|avc1|h264)'][tbr<={v}]+ba/b[vcodec~='^(av01|vp0?9|avc1|h264)'][tbr<={k}]/bv*[tbr<={v}]+ba/b[tbr<={k}]/{FORMAT}"
+            )
+        }
+        None => FORMAT.to_string(),
+    };
 
     // 1. Extract information and pick the formats.
     let out = tokio::select! {
         o = ytdlp()
-            .args(["-J", "--cookies-from-browser", &cookies, "-f", FORMAT, "-S", &sort, "--", url])
+            .args(["-J", "--cookies-from-browser", &cookies, "-f", &format, "-S", &sort, "--", url])
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output() => o.context("yt-dlp is not installed")?,
@@ -303,6 +321,8 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, room: u64, t
     };
     // A live broadcast: play the original stream through the server, without saving it.
     if info["is_live"].as_bool() == Some(true) {
+        let codecs = mse_codecs(&formats);
+        job.set(|s| s.codecs = codecs);
         let f = &formats[0];
         let src = f["manifest_url"].as_str().filter(|_| formats.len() == 1 && f["protocol"].as_str().map(|p| p.starts_with("m3u8")).unwrap_or(false))
             .or(f["url"].as_str())
@@ -318,7 +338,8 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, room: u64, t
             headers,
             page: info["webpage_url"].as_str().unwrap_or(url).to_string(),
             twitch: site.starts_with("twitch"),
-            height,
+            height: f["height"].as_u64().map(|h| h as u32).unwrap_or(height),
+            fps: num(&f["fps"]).map(|f| f.round() as u32).unwrap_or(30),
         });
         meta.duration = None;
         job.set(|s| {
@@ -331,6 +352,8 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, room: u64, t
         info!("video {id}: live broadcast, playing through the server");
         return Ok(());
     }
+    let codecs = mse_codecs(&formats);
+    job.set(|s| s.codecs = codecs.clone());
     let estimate: u64 = formats.iter().map(|f| f["filesize"].as_u64().or(f["filesize_approx"].as_u64()).unwrap_or(0)).sum();
     if estimate > room {
         bail!("The video is larger than the remaining download quota.");
@@ -423,8 +446,18 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, room: u64, t
     // 3. Live stream: ffmpeg follows the growing files and writes fragmented MP4 for the player.
     let mut live_child = None;
     if can_live {
-        for _ in 0..150 {
-            if parts.iter().all(|(p, _)| std::fs::metadata(p).map(|m| m.len() > 64 * 1024).unwrap_or(false)) {
+        // Wait until each stream has started. Audio-only streams are small: wait until they are
+        // complete (a few seconds at most) and read them as normal files. Only the video is read
+        // while it grows; a finished input read in "follow" mode would stop the audio early.
+        let audio_done = |i: usize| {
+            let p = progress.lock().unwrap()[i];
+            p.1 > 0 && p.0 >= p.1
+        };
+        for _ in 0..300 {
+            let ready = parts.iter().enumerate().all(|(i, (p, has_video))| {
+                if *has_video { std::fs::metadata(p).map(|m| m.len() > 64 * 1024).unwrap_or(false) } else { audio_done(i) }
+            });
+            if ready {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -432,13 +465,16 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, room: u64, t
         if parts.iter().all(|(p, _)| p.exists()) {
             let mut c = Command::new("ffmpeg");
             c.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
-            for (p, _) in &parts {
-                c.args(["-follow", "1", "-rw_timeout", "6000000", "-i"]).arg(format!("file:{}", p.display()));
+            for (i, (p, has_video)) in parts.iter().enumerate() {
+                if *has_video || !audio_done(i) {
+                    c.args(["-follow", "1", "-rw_timeout", "6000000"]);
+                }
+                c.arg("-i").arg(format!("file:{}", p.display()));
             }
             for i in 0..parts.len() {
                 c.args(["-map", &i.to_string()]);
             }
-            c.args(["-c", "copy"]).args(bsf).args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "-f", "mp4", "-y"])
+            c.args(["-c", "copy"]).args(bsf).args(["-movflags", "+frag_keyframe+empty_moov+default_base_moof+delay_moov", "-frag_duration", "1000000", "-f", "mp4", "-y"])
                 .arg(&job.live_path)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -553,6 +589,29 @@ async fn run(app: &App, job: &Job, id: i64, url: &str, height: u32, room: u64, t
     Ok(())
 }
 
+/// Codec string for Media Source Extensions from yt-dlp's format fields.
+fn mse_codecs(formats: &[Value]) -> Option<String> {
+    let mut out = Vec::new();
+    for f in formats {
+        for key in ["vcodec", "acodec"] {
+            let Some(c) = f[key].as_str() else { continue };
+            if c == "none" || c.is_empty() {
+                continue;
+            }
+            let c = match c {
+                "vp9" => "vp09.00.40.08",
+                "h264" | "avc1" => "avc1.640028",
+                "aac" => "mp4a.40.2",
+                other => other,
+            };
+            if !out.iter().any(|x: &String| x == c) {
+                out.push(c.to_string());
+            }
+        }
+    }
+    (!out.is_empty()).then(|| out.join(","))
+}
+
 fn which(cmd: &str) -> bool {
     std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
@@ -586,15 +645,18 @@ pub async fn live(_: Authed, State(app): State<Arc<App>>, Path(id): Path<i64>) -
         // which would otherwise change the picture format mid-stream.
         let mut feeder = None;
         if src.twitch && which("streamlink") {
-            let q = match src.height {
-                h if h >= 1080 => "1080p60,1080p30,1080p,720p60,720p30,720p,best",
-                h if h >= 720 => "720p60,720p30,720p,480p30,480p,best",
-                _ => "480p30,480p,360p30,360p,worst",
-            };
+            // The quality yt-dlp picked for the budget, then lower ones as fallbacks.
+            let ladder = [(1080, 60), (1080, 30), (720, 60), (720, 30), (480, 30), (360, 30), (160, 30)];
+            let mut names: Vec<String> = vec![format!("{}p{}", src.height, src.fps), format!("{}p", src.height)];
+            for (h, f) in ladder.iter().filter(|(h, _)| *h < src.height || (*h == src.height)) {
+                names.push(format!("{h}p{f}"));
+            }
+            names.push("worst".into());
+            let q = names.join(",");
             let sl = Command::new("streamlink")
                 .args(["--twitch-disable-ads", "--twitch-low-latency", "--stdout", "--loglevel", "error"])
                 .arg(&src.page)
-                .arg(q)
+                .arg(&q)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -615,7 +677,7 @@ pub async fn live(_: Authed, State(app): State<Arc<App>>, Path(id): Path<i64>) -
             }
             c.arg("-i").arg(&src.url).stdin(Stdio::null());
         }
-        c.args(["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "1000000", "-f", "mp4", "pipe:1"])
+        c.args(["-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+frag_keyframe+empty_moov+default_base_moof+delay_moov", "-frag_duration", "1000000", "-f", "mp4", "pipe:1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);

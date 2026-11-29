@@ -25,6 +25,8 @@ enum In {
     Ice { mline: u32, cand: String },
     #[serde(rename = "bitrate")]
     Bitrate { kbps: u32 },
+    #[serde(rename = "pause")]
+    Pause { on: bool },
     #[serde(rename = "m")]
     Move { x: i32, y: i32 },
     #[serde(rename = "b")]
@@ -147,6 +149,7 @@ async fn session(app: Arc<App>, socket: WebSocket) {
                     Ok(In::Answer { sdp }) => { if let Err(e) = stream.set_answer(&sdp) { warn!("answer: {e}"); } }
                     Ok(In::Ice { mline, cand }) => stream.add_ice(mline, &cand),
                     Ok(In::Bitrate { kbps }) => stream.set_bitrate(kbps),
+                    Ok(In::Pause { on }) => stream.set_paused(on),
                     Ok(other) => handle_input(&app, other),
                     Err(_) => {}
                 },

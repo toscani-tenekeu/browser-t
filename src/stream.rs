@@ -30,7 +30,7 @@ impl Stream {
         let audio = if pulse.exists() {
             format!(
                 "pulsesrc server=unix:{} device=browser.monitor do-timestamp=true provide-clock=false buffer-time=40000 latency-time=10000 \
-                 ! queue max-size-time=100000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
+                 ! valve name=avalve drop=false ! queue max-size-time=100000000 leaky=downstream ! audioconvert ! audioresample ! audio/x-raw,rate=48000,channels=2 \
                  ! opusenc bitrate=128000 frame-size=10 ! rtpopuspay pt=111 \
                  ! application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000 ! webrtc.",
                 pulse.display()
@@ -42,16 +42,17 @@ impl Stream {
             "webrtcbin name=webrtc bundle-policy=max-bundle \
              ximagesrc display-name={display} show-pointer=false use-damage=false remote=false \
              ! video/x-raw,framerate={fps}/1 ! queue max-size-buffers=1 leaky=downstream \
-             ! videoconvert n-threads=3 ! video/x-raw,format=I420 \
+             ! valve name=vvalve drop=false ! videoconvert n-threads=3 ! video/x-raw,format=I420 \
              ! x264enc name=venc tune=zerolatency speed-preset=superfast pass=qual quantizer={crf} bitrate={kbps} \
                  vbv-buf-capacity=300 key-int-max={gop} intra-refresh=true \
              ! video/x-h264,profile={profile} \
              ! rtph264pay config-interval=-1 aggregate-mode=zero-latency pt=102 \
              ! application/x-rtp,media=video,encoding-name=H264,payload=102,clock-rate=90000 ! webrtc. {audio}",
             display = cfg.display_name(),
-            // Intra refresh repaints the picture over one second instead of sending big keyframes.
-            gop = fps,
-            crf = 20,
+            // Intra refresh repaints the picture over 5 s instead of sending big keyframes: a still
+            // page then costs almost nothing, and lost packets are resent (NACK) anyway.
+            gop = fps * 5,
+            crf = 19,
         );
         let pipeline = gst::parse::launch(&desc)
             .context("build pipeline")?
@@ -147,6 +148,16 @@ impl Stream {
     pub fn add_ice(&self, mline: u32, cand: &str) {
         if !cand.is_empty() {
             self.webrtc.emit_by_name::<()>("add-ice-candidate", &[&mline, &cand]);
+        }
+    }
+
+    /// Stop sending the screen (and sound) entirely, e.g. while the viewer watches a video in the
+    /// HD player, so the whole connection is free for it. Intra refresh repairs the picture on resume.
+    pub fn set_paused(&self, paused: bool) {
+        for name in ["vvalve", "avalve"] {
+            if let Some(v) = self.pipeline.by_name(name) {
+                v.set_property("drop", paused);
+            }
         }
     }
 

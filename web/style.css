@@ -98,7 +98,7 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 .hdmenu { width: 270px; padding: 8px; gap: 2px; }
 .hdmenu > button { display: grid; gap: 2px; height: auto; padding: 8px 10px; white-space: normal; text-align: left; }
 .hdmenu .hint { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
-.hdq { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; padding-bottom: 6px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
+.hdq { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; padding-bottom: 6px; margin-bottom: 4px; border-bottom: 1px solid var(--line); }
 .hdq button { height: 28px; border-radius: 8px; border: 1px solid var(--line); background: transparent; }
 .hdq button.on { background: #0f62fe; border-color: #0f62fe; color: #fff; }
 
@@ -159,3 +159,5 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 .wlx { align-self: start; opacity: 0; border: 0; background: none; color: #aaa; font-size: 16px; padding: 2px 6px; cursor: pointer; }
 .wlist li:hover .wlx { opacity: 1; }
 .wempty { color: #aaa; font-size: 14px; grid-template-columns: 1fr !important; cursor: default !important; }
+.wnote { position: absolute; left: 50%; top: 14px; transform: translateX(-50%); background: rgba(20,20,20,.88); color: #f1f1f1; padding: 8px 14px; border-radius: 18px; font-size: 13px; pointer-events: none; }
+.wnote[hidden] { display: none; }

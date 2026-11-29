@@ -152,6 +152,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         .route("/api/fetch", post(files::fetch_start))
         .route("/api/fetches", get(files::fetch_list))
         .route("/api/fetches/{id}", delete(files::fetch_cancel))
+        .route("/api/speedtest", get(speedtest))
         .route("/api/video", post(video::start))
         .route("/api/video/{id}", get(video::status))
         .route("/api/video/{id}/live", get(video::live))
@@ -284,4 +285,25 @@ async fn settings(_: auth::Authed, State(app): State<Arc<App>>, Json(s): Json<Se
 async fn restart_browser(_: auth::Authed, State(app): State<Arc<App>>) -> StatusCode {
     app.desktop.restart_chrome();
     StatusCode::NO_CONTENT
+}
+
+/// Incompressible bytes for measuring the viewer's download speed (up to 16 MB per request).
+async fn speedtest(_: auth::Authed, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> Response {
+    use rand::RngCore;
+    static BLOCK: std::sync::OnceLock<axum::body::Bytes> = std::sync::OnceLock::new();
+    let block = BLOCK
+        .get_or_init(|| {
+            let mut b = vec![0u8; 256 * 1024];
+            rand::thread_rng().fill_bytes(&mut b);
+            b.into()
+        })
+        .clone();
+    let total: usize = q.get("bytes").and_then(|v| v.parse().ok()).unwrap_or(4 << 20).min(16 << 20);
+    let n = total.div_ceil(block.len());
+    let stream = futures_util::stream::iter((0..n).map(move |_| Ok::<_, std::io::Error>(block.clone())));
+    (
+        [(header::CONTENT_TYPE, "application/octet-stream"), (header::CACHE_CONTROL, "no-store")],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
 }
