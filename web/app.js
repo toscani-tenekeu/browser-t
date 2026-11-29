@@ -143,6 +143,7 @@ function onMessage(m) {
     case "starting": show("Starting the browser"); break;
     case "screen":
       W = m.w; H = m.h; setResSelect(W, H); layout();
+      fetch("/api/player").then((r) => r.json()).then((p) => { $("pstop").hidden = !p.on; }).catch(() => {});
       newPeer(m.stun);
       break;
     case "offer":
@@ -158,6 +159,7 @@ function onMessage(m) {
       break;
     case "cursor": setCursor(m); break;
     case "net": showNet(m); break;
+    case "player": $("pstop").hidden = !m.on; break;
     case "clip": gotClip(m.text); lastRemoteCopy = m.text; break;
     case "restart": show("Restarting"); break;
     case "kicked":
@@ -1453,6 +1455,12 @@ setInterval(() => {
   }
   wPrev = { end, t: now };
 }, 1000);
+
+$("pstop").onclick = async () => {
+  $("pstop").hidden = true;
+  await fetch("/api/player", { method: "DELETE" }).catch(() => {});
+  sink.focus({ preventScroll: true });
+};
 
 // ---------- start ----------
 showBar(); hideBarSoon();

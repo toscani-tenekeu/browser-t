@@ -175,7 +175,7 @@ async fn serve(cfg: config::Config) -> Result<()> {
         .route("/api/audio/{file}", get(video::audio_file))
         .route("/api/library/{name}/audio", post(video::audio_prepare))
         .route("/api/library/{name}/stream", post(video::stream_play))
-        .route("/api/player", delete(video::stream_stop))
+        .route("/api/player", delete(video::stream_stop).get(video::stream_status))
         .route("/ws", get(ws::handler))
         .with_state(app);
 
