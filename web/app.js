@@ -1195,6 +1195,8 @@ async function loadLibrary() {
     ul.append(li);
   }
   markCurrent();
+  const cur = library.find((x) => x.name === current);
+  if (cur && cur.meta && $("wq").textContent.startsWith("Quality")) setupQuality(current, cur.meta);
 }
 function markCurrent() { document.querySelectorAll("#wlist li").forEach((li) => li.classList.toggle("on", li.dataset.name === current)); }
 
@@ -1382,14 +1384,15 @@ let qSwitch = null;
 function setupQuality(name, meta) {
   const btn = $("wq"), menu = $("wqmenu");
   menu.hidden = true;
-  const h = (meta && meta.height) || 0;
+  // Effective resolution: wide films (e.g. 3840x1600) count by width, so 4K is 4K and 480p is 480p.
+  const h = meta ? Math.max(meta.height || 0, Math.round(((meta.width || 0) * 9) / 16)) : 0;
   btn.hidden = false;
   btn.replaceChildren(document.createTextNode(h ? qName(h) : "Quality"), ...(h >= 2160 ? [el("span", { class: "wqbadge" }, "4K")] : []), document.createTextNode(" ▾"));
   menu.replaceChildren(el("div", { class: "wqhead" }, "Quality"));
   const online = meta && meta.webpage_url && meta.site !== "Torrent";
   if (!online) {
-    menu.append(el("button", { class: "on", disabled: "" }, h ? `Original · ${qName(h)}` : "Original"),
-      el("div", { class: "wqnote" }, "Other resolutions need the video from its website. This file came from a torrent, and converting a 4K film live is too heavy for this server."));
+    menu.append(el("button", { class: "on", disabled: "" }, el("span", {}, "Original"), el("span", { class: "wqres" }, h ? qName(h) : "")),
+      el("div", { class: "wqnote" }, "Only the original quality is available for this file."));
   } else {
     const offered = (meta.heights && meta.heights.length ? meta.heights : LADDER).filter((x) => LADDER.includes(x) || x <= 2160);
     const list = LADDER.filter((x) => offered.some((o) => Math.abs(o - x) <= x * 0.1) || !meta.heights || !meta.heights.length);
