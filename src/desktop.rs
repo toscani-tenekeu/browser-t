@@ -128,22 +128,24 @@ impl Desktop {
         }
     }
 
+    /// Writes the Xauthority file with a FamilyWild entry so the cookie
+    /// matches any hostname. `xauth add` keys the entry to the current
+    /// hostname, which breaks every new X client once the host is renamed.
     async fn write_xauth(&self) -> Result<()> {
         let path = self.cfg.xauth();
         let _ = std::fs::remove_file(&path);
         let mut cookie = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut cookie);
-        let st = Command::new("xauth")
-            .arg("-q")
-            .arg("-f")
-            .arg(&path)
-            .args(["add", &self.cfg.display_name(), ".", &hex::encode(cookie)])
-            .status()
-            .await
-            .context("run xauth")?;
-        if !st.success() {
-            bail!("xauth failed");
-        }
+        let data = xauth_entry(&self.cfg.display.to_string(), &cookie);
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .context("create Xauthority")?;
+        f.write_all(&data).context("write Xauthority")?;
         Ok(())
     }
 
@@ -259,4 +261,30 @@ fn prepare_prefs(profile: &Path, downloads: &Path) -> Result<()> {
     set(&mut v, &["browser", "has_seen_welcome_page"], true.into());
     std::fs::write(&path, serde_json::to_vec(&v)?)?;
     Ok(())
+}
+
+/// One Xauthority record: FamilyWild (any address), the display number and
+/// an MIT-MAGIC-COOKIE-1 cookie. All lengths are big-endian u16.
+fn xauth_entry(display: &str, cookie: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xffffu16.to_be_bytes());
+    for field in [&b""[..], display.as_bytes(), b"MIT-MAGIC-COOKIE-1", cookie] {
+        out.extend_from_slice(&(field.len() as u16).to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+#[cfg(test)]
+mod xauth_tests {
+    #[test]
+    fn wild_entry_layout() {
+        let e = super::xauth_entry("99", &[0xab; 16]);
+        assert_eq!(&e[..4], &[0xff, 0xff, 0, 0]);
+        assert_eq!(&e[4..8], &[0, 2, b'9', b'9']);
+        assert_eq!(&e[8..10], &[0, 18]);
+        assert_eq!(&e[10..28], b"MIT-MAGIC-COOKIE-1");
+        assert_eq!(&e[28..30], &[0, 16]);
+        assert_eq!(e.len(), 46);
+    }
 }
