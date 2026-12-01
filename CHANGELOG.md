@@ -4,6 +4,11 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-01
+### Changed
+- CI: bound the apt install step so it cannot hang (#47)
+- Write Xauthority with FamilyWild so a hostname change can't lock out X clients (#45)
+- README: clearer headline (#43)
 ## [0.5.1] - 2026-11-29
 
 ### Fixed
