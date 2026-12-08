@@ -108,4 +108,6 @@ Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md). R
 
 ## License
 
-[MIT](LICENSE) © Toscani Tenekeu
+browser-t is free software under the [MIT License](LICENSE).
+
+© Toscani Tenekeu
